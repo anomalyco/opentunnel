@@ -914,8 +914,8 @@ cluster) filled the 10,240 on most machines for a minute or two, and new connect
 
 | Regions (Nov 2026) | Size | Bridges per machine | Baseline |
 | --- | --- | --- | --- |
-| cdg (2026-11-16), fra (2026-11-18), lhr (2026-11-30), nrt (2026-12-01), sin (2026-12-02) | `performance-1x`, 2 GB | ~2,000-3,500 | 1 core |
-| sjc (2026-11-16), ord, iad (2026-11-23), gru (2026-11-28) | `shared-cpu-4x` | ~800-2,300 | 1/4 core |
+| cdg (2026-11-16), fra (2026-11-18), lhr (2026-11-30), nrt (2026-12-01), sin (2026-12-02), sjc (2026-12-07) | `performance-1x`, 2 GB | ~2,000-3,500 | 1 core |
+| ord, iad (2026-11-23), gru (2026-11-28) | `shared-cpu-4x` | ~800-2,300 | 1/4 core |
 | syd | `shared-cpu-2x` | ~450-1,000 | 1/8 core |
 | jnb | `shared-cpu-1x` | ~35 | 1/16 core |
 
