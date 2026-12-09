@@ -228,6 +228,17 @@ with an attached bridge keep their record in memory, so visitor traffic and
 token checks for them never touch the database; a bridge that attaches during
 an outage is accepted from a cached record.
 
+A connection handed back to the pool is pinged before reuse; one whose ping
+takes over 5 s (`RELEASE_TIMEOUT`) is replaced by a new connection and its
+socket dropped (`replaced a database connection that stopped answering`).
+sqlx's own release ping and its closes have no limit and wait on the TLS stream
+to read, so until 2026-12-09 every statement `timed` gave up on over a socket
+that had stopped answering kept its pool slot forever: machines in `fra` and
+`lhr` leaked all 50 over about a day, answered every statement `storage timed
+out` until restarted, and their clients drifted to `cdg`. A machine whose
+`opentunnel_db_pool_connections{state="in_use"}` stays at the pool size has
+that or a database outage.
+
 Opening a connection may take up to 20 s (`CONNECT_TIMEOUT` in `store.rs`):
 TCP and TLS to PlanetScale's nearest edge, then the MySQL handshake, which the
 edge relays to us-east-1, several round trips from far regions (`jnb`

@@ -106,6 +106,9 @@ const COUNTS_TIMEOUT: Duration = Duration::from_secs(60);
 /// still bounded by its own limit (`timed`, and 4 s for an attach), which fails an attach while the client can
 /// back off. A 3 s acquire timeout aborted every connection that took longer, at startup forever (gru).
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long the check of a connection handed back to the pool may take before it is replaced (see
+/// [`replace_stalled`]).
+const RELEASE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Each address's TCP connect in the diagnostics after a failed startup connection.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 /// How often the pool is topped up to `MIN_CONNECTIONS` in the background.
@@ -365,6 +368,35 @@ async fn drop_bridges(connection: &mut MySqlConnection) {
     }
 }
 
+/// Swaps a pooled connection that stopped answering for a new one, dropping the old one's socket.
+///
+/// sqlx pings every connection handed back to the pool, with no limit, and its `close` and `close_hard` wait for
+/// the TLS stream to read too, so a connection dropped mid-statement on a socket that stopped answering (a statement
+/// `timed` gave up on) held its slot forever. In December 2026 machines in `fra` and `lhr` leaked all 50 that way
+/// over a day and failed every statement until restarted. Only dropping the connection frees it, and the release hook
+/// can only replace it, so a new one is opened in its place (retrying while the database is unreachable, when the
+/// slot is of no use anyway).
+async fn replace_stalled(connection: &mut MySqlConnection, options: &MySqlConnectOptions) {
+    let mut delay = Duration::from_secs(1);
+    loop {
+        match tokio::time::timeout(CONNECT_TIMEOUT, options.connect()).await {
+            Ok(Ok(fresh)) => {
+                drop(std::mem::replace(connection, fresh));
+                warn!("replaced a database connection that stopped answering");
+                return;
+            }
+            Ok(Err(error)) => {
+                warn!(%error, "could not replace a database connection that stopped answering")
+            }
+            Err(_) => warn!(
+                "could not replace a database connection that stopped answering: connecting timed out"
+            ),
+        }
+        tokio::time::sleep(delay).await;
+        delay = (delay * 2).min(Duration::from_secs(15));
+    }
+}
+
 async fn timed<T>(operation: &'static str, future: impl Future<Output = Result<T>>) -> Result<T> {
     timed_within(operation, QUERY_TIMEOUT, future).await
 }
@@ -442,6 +474,7 @@ impl Store {
 
     fn connect_with(url: &str, max_connections: u32) -> Result<Self> {
         let options = connect_options(url)?;
+        let fresh = Arc::new(options.clone());
         let pool = MySqlPoolOptions::new()
             .max_connections(max_connections)
             .min_connections(MIN_CONNECTIONS.min(max_connections))
@@ -451,6 +484,18 @@ impl Store {
             .idle_timeout(Duration::from_secs(60))
             .max_lifetime(Duration::from_secs(30 * 60))
             .test_before_acquire(false)
+            .after_release(move |connection, _| {
+                let options = fresh.clone();
+                Box::pin(async move {
+                    match tokio::time::timeout(RELEASE_TIMEOUT, connection.ping()).await {
+                        Ok(pinged) => pinged.map(|()| true),
+                        Err(_) => {
+                            replace_stalled(connection, &options).await;
+                            Ok(true)
+                        }
+                    }
+                })
+            })
             .connect_lazy_with(options.clone());
         Ok(Self {
             pool,
@@ -1773,6 +1818,97 @@ mod tests {
         }
     }
 
+    /// Forwards to the test database; connections opened before `stall` is called stop passing bytes but stay open,
+    /// like a socket whose peer vanished without a reset.
+    struct StallingProxy {
+        port: u16,
+        epoch: Arc<std::sync::atomic::AtomicU64>,
+    }
+
+    impl StallingProxy {
+        async fn start(upstream: String) -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let epoch = Arc::new(AtomicU64::new(0));
+            let shared = epoch.clone();
+            tokio::spawn(async move {
+                loop {
+                    let Ok((client, _)) = listener.accept().await else {
+                        return;
+                    };
+                    let Ok(server) = tokio::net::TcpStream::connect(&upstream).await else {
+                        continue;
+                    };
+                    let opened = shared.load(Ordering::SeqCst);
+                    let (client_read, client_write) = client.into_split();
+                    let (server_read, server_write) = server.into_split();
+                    for (mut from, mut to) in [
+                        (
+                            Box::new(client_read) as Box<dyn tokio::io::AsyncRead + Send + Unpin>,
+                            Box::new(server_write) as Box<dyn tokio::io::AsyncWrite + Send + Unpin>,
+                        ),
+                        (Box::new(server_read), Box::new(client_write)),
+                    ] {
+                        let epoch = shared.clone();
+                        tokio::spawn(async move {
+                            let mut buffer = [0u8; 8192];
+                            loop {
+                                let read = from.read(&mut buffer).await.unwrap_or(0);
+                                if read == 0 {
+                                    return;
+                                }
+                                if epoch.load(Ordering::SeqCst) > opened {
+                                    std::future::pending::<()>().await;
+                                }
+                                if to.write_all(&buffer[..read]).await.is_err() {
+                                    return;
+                                }
+                            }
+                        });
+                    }
+                }
+            });
+            Self { port, epoch }
+        }
+
+        fn stall(&self) {
+            self.epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_connection_stalled_mid_statement_frees_its_pool_slot() {
+        let Some(url) = test_database_url().await else {
+            return;
+        };
+        let mut url = url::Url::parse(&url).unwrap();
+        let upstream = format!("{}:{}", url.host_str().unwrap(), url.port().unwrap_or(3306));
+        let proxy = StallingProxy::start(upstream).await;
+        url.set_host(Some("127.0.0.1")).unwrap();
+        url.set_port(Some(proxy.port)).unwrap();
+        // One connection, so a leaked slot would leave nothing for the next statement.
+        let store = Store::connect_with(url.as_str(), 1).unwrap();
+        store.pool.execute("SELECT 1").await.unwrap();
+
+        proxy.stall();
+        let stalled = timed_within("stalled", Duration::from_millis(500), async {
+            store.pool.execute("SELECT 1").await.map(drop).map_err(db)
+        })
+        .await;
+        assert!(stalled.is_err());
+
+        // The stalled connection never answers again; the next statement gets a new one once the release check
+        // gives up on it.
+        timed_within(
+            "after_stall",
+            RELEASE_TIMEOUT + Duration::from_secs(5),
+            async { store.pool.execute("SELECT 1").await.map(drop).map_err(db) },
+        )
+        .await
+        .expect("the stalled connection's slot was freed");
+    }
     #[test]
     fn requires_tls_for_remote_databases() {
         let remote = connect_options("mysql://u:p@aws.connect.psdb.cloud/opentunnel").unwrap();
