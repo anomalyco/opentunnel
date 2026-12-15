@@ -11,6 +11,8 @@ use serde::Deserialize;
 use serde_json::json;
 use tracing::warn;
 
+use crate::acme::Transient;
+
 #[derive(Clone)]
 pub enum DnsProvider {
     /// The Cloudflare DNS API, with a token that can edit the zone.
@@ -144,10 +146,28 @@ impl DnsProvider {
                     .send()
                     .await?;
                 let status = response.status();
-                let body: CloudflareResponse<Created> = response
-                    .json()
-                    .await
-                    .map_err(|_| anyhow!("DNS record creation failed"))?;
+                let retry_after = response
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| value.trim().parse::<u64>().ok())
+                    .map(Duration::from_secs);
+                // Rate limits and server errors (often without a JSON body) pass: the job tries again later.
+                let transient = status == 429 || status.is_server_error();
+                let body: CloudflareResponse<Created> = match response.json().await {
+                    Ok(body) => body,
+                    Err(_) if transient => {
+                        return Err(Transient {
+                            message: format!(
+                                "DNS record creation failed: HTTP {}",
+                                status.as_u16()
+                            ),
+                            retry_after,
+                        }
+                        .into());
+                    }
+                    Err(_) => bail!("DNS record creation failed: HTTP {}", status.as_u16()),
+                };
                 match body.result {
                     Some(created) if status.is_success() && body.success => {
                         crate::metrics::dns_record("created");
@@ -179,10 +199,23 @@ impl DnsProvider {
                             .map(|error| error.message)
                             .filter(|message| !message.is_empty())
                             .collect();
-                        if messages.is_empty() {
-                            bail!("DNS record creation failed")
+                        let message = if messages.is_empty() {
+                            format!("DNS record creation failed: HTTP {}", status.as_u16())
+                        } else {
+                            format!(
+                                "DNS record creation failed: HTTP {}: {}",
+                                status.as_u16(),
+                                messages.join(", ")
+                            )
+                        };
+                        if transient {
+                            return Err(Transient {
+                                message,
+                                retry_after,
+                            }
+                            .into());
                         }
-                        bail!("{}", messages.join(", "))
+                        bail!("{message}")
                     }
                 }
             }

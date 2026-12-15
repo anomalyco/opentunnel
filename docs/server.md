@@ -498,6 +498,12 @@ against the same budget.
   certificate) before due first issuance, and first issuance never takes the
   last of a machine's `ISSUANCE_CONCURRENCY` slots, so a flood of new
   certificates cannot hold up renewals.
+- **Renewals spread**: a tunnel's renewal is due 30 days before its
+  certificate expires plus a stable offset of up to a day from its ID
+  (`service::renew_at`). ZeroSSL certificates all expire at 23:59:59 UTC, so
+  without it every tunnel issued on one day renewed in the same minute, and
+  the burst of challenge records ran into Cloudflare's API rate limit (1,200
+  requests per 5 minutes). A Cloudflare 429 or 5xx is transient for the job.
 
 Rates use GCRA: each key stores when its budget is full again, a request
 passes while that is at most `(burst - 1) × interval` ahead and pushes it one
