@@ -24,6 +24,20 @@ use crate::store::{Conflict, Job, JobKind, Store};
 
 /// Renew this long before the current certificate expires.
 pub const RENEW_BEFORE_MS: u64 = 30 * DAY_MS;
+/// Renewals are spread over this long after `RENEW_BEFORE_MS`: ZeroSSL certificates all expire at 23:59:59 UTC,
+/// so without it every tunnel issued on one day renews in the same minute, and the burst of challenge records
+/// exceeds Cloudflare's API rate limit (Dec 15, 2026: 31 renewals failed).
+pub const RENEWAL_SPREAD_MS: u64 = DAY_MS;
+/// When the renewal of tunnel `id`'s certificate expiring at `expiry` is due: `RENEW_BEFORE_MS` before it, plus a
+/// stable offset within `RENEWAL_SPREAD_MS` from the tunnel's ID.
+pub fn renew_at(id: &str, expiry: u64) -> u64 {
+    // FNV-1a, which stays the same across builds (unlike std's hasher), so an alarm keeps its time.
+    let hash = id.bytes().fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    });
+    expiry.saturating_sub(RENEW_BEFORE_MS) + hash % RENEWAL_SPREAD_MS
+}
+
 /// Tunnels with no connection in this window are not renewed and expire.
 pub const ACTIVE_WINDOW_MS: u64 = 90 * DAY_MS;
 pub const RENEWAL_RETRY_MS: u64 = HOUR_MS;
@@ -1170,7 +1184,7 @@ impl Service {
         let Some(expiry) = record.ready_expiry().and_then(parse_iso) else {
             return Ok(());
         };
-        let renew_at = expiry.saturating_sub(RENEW_BEFORE_MS);
+        let renew_at = renew_at(&record.id, expiry);
         self.set_alarm(&record.id, Some(renew_at.max(self.now() + MINUTE_MS)))
             .await
     }
@@ -1203,7 +1217,7 @@ impl Service {
         {
             return Ok(());
         }
-        if expiry.saturating_sub(RENEW_BEFORE_MS) > now {
+        if renew_at(&record.id, expiry) > now {
             return self.schedule_renewal(&record).await;
         }
         if !self.is_active(&state, &record) {
@@ -1255,7 +1269,7 @@ impl Service {
             parse_iso(&renewal.started_at)
                 .is_none_or(|started| now.saturating_sub(started) >= RENEWAL_STALE_MS)
         });
-        if (record.renewal.is_none() || stale) && expiry.saturating_sub(RENEW_BEFORE_MS) <= now {
+        if (record.renewal.is_none() || stale) && renew_at(&record.id, expiry) <= now {
             self.start_renewal(state, record).await
         } else if match alarm {
             Some(alarm) => alarm,
@@ -2139,9 +2153,11 @@ mod tests {
         harness.tunnel(expiry, Some(T0)).await;
 
         harness.service.alarm("abcdefghijkl").await.unwrap();
-        assert_eq!(harness.alarm().await, Some(expiry - RENEW_BEFORE_MS));
+        let due = renew_at("abcdefghijkl", expiry);
+        assert_eq!(harness.alarm().await, Some(due));
+        assert!(due >= expiry - RENEW_BEFORE_MS && due < expiry - RENEW_BEFORE_MS + DAY_MS);
 
-        harness.advance(30 * DAY_MS);
+        harness.advance(due - T0);
         assert_eq!(
             crate::jobs::fire_due_alarms(&harness.service)
                 .await
@@ -2184,7 +2200,7 @@ mod tests {
         assert!(record.renewal.is_none());
         assert_eq!(
             harness.alarm().await,
-            Some(renewed_expiry - RENEW_BEFORE_MS)
+            Some(renew_at("abcdefghijkl", renewed_expiry))
         );
         assert_eq!(harness.events("certificate.renewed").len(), 1);
     }
@@ -2260,8 +2276,28 @@ mod tests {
         harness.tunnel(T0 + 80 * DAY_MS, None).await;
         let (bridge, _rx) = harness.bridge().await;
         harness.attach(&bridge, &["@"]).await.unwrap();
-        assert_eq!(harness.alarm().await, Some(T0 + 50 * DAY_MS));
+        assert_eq!(
+            harness.alarm().await,
+            Some(renew_at("abcdefghijkl", T0 + 80 * DAY_MS))
+        );
         assert!(harness.record().await.last_connected_at.is_some());
+    }
+
+    #[test]
+    fn spreads_renewals_of_one_expiry_over_a_day() {
+        let expiry = T0 + 90 * DAY_MS;
+        let hours: std::collections::HashSet<u64> = (0..1000)
+            .map(|n| {
+                let due = renew_at(&format!("tunnel{n:06}"), expiry);
+                assert!(due >= expiry - RENEW_BEFORE_MS && due < expiry - RENEW_BEFORE_MS + DAY_MS);
+                (due - (expiry - RENEW_BEFORE_MS)) / HOUR_MS
+            })
+            .collect();
+        assert_eq!(hours.len(), 24);
+        assert_eq!(
+            renew_at("abcdefghijkl", expiry),
+            renew_at("abcdefghijkl", expiry)
+        );
     }
 
     #[tokio::test]
