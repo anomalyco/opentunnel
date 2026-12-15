@@ -283,6 +283,7 @@ impl Server {
             service.store.clone(),
             service.clock.clone(),
         )));
+        tasks.push(tokio::spawn(jobs::run_alarm_sweeper(service.clone())));
         tasks.push(tokio::spawn(jobs::run_reconcile(service)));
         tasks.push(tokio::spawn(jobs::run_dns_sweeper(self.jobs.clone())));
         Ok(tasks)

@@ -15,7 +15,7 @@ use crate::clock::{DAY_MS, HOUR_MS, MINUTE_MS};
 use crate::crypto::uuid;
 use crate::issuer::Issuer;
 use crate::retry;
-use crate::service::{RENEW_BEFORE_MS, Service};
+use crate::service::{RENEW_BEFORE_MS, RENEWAL_RETRY_MS, Service};
 use crate::store::{Job, JobKind, LEASE_MS, ServerCertificate};
 use crate::tls;
 
@@ -655,15 +655,20 @@ async fn fire_due_alarms_and_next(service: &Service) -> Result<(usize, Option<u6
         .await?;
     for id in &due {
         if let Err(error) = service.alarm(id).await {
-            // Like a Durable Object alarm that throws: try again shortly.
+            // Try again in an hour: a storm of failures (the database or Cloudflare struggling) must not come
+            // back every minute. The taken alarm's lease (`store::ALARM_LEASE_MS`) already does that, unless
+            // the handling moved it; this makes sure.
             error!(%error, tunnel = %id, "renewal alarm failed");
-            service
+            if let Err(error) = service
                 .store
-                .set_alarm(id, Some(service.now() + MINUTE_MS))
-                .await?;
+                .set_alarm(id, Some(service.now() + RENEWAL_RETRY_MS))
+                .await
+            {
+                warn!(%error, tunnel = %id, "setting a failed renewal alarm again failed");
+            }
         }
     }
-    // An alarm that failed was set a minute out, after the next one was read.
+    // The handled alarms set new ones after the next one was read.
     let next = if due.is_empty() {
         next
     } else {
@@ -700,6 +705,26 @@ pub async fn run_sweeper(service: Service) {
         interval.tick().await;
         if let Err(error) = service.sweep().await {
             error!(%error, "bridge sweep failed");
+        }
+    }
+}
+
+/// How often each machine looks for tunnels that lost their renewal alarm.
+const ALARM_SWEEP_EVERY_MS: u64 = 3 * HOUR_MS;
+
+/// Every few hours (at a random point, so machines take turns), sets lost renewal alarms again
+/// (`Service::rearm_lost_alarms`). The query reads only live tunnels without an alarm, so every machine may
+/// run it.
+pub async fn run_alarm_sweeper(service: Service) {
+    loop {
+        tokio::time::sleep(Duration::from_millis(
+            ALARM_SWEEP_EVERY_MS / 2 + (retry::jitter() * ALARM_SWEEP_EVERY_MS as f64) as u64,
+        ))
+        .await;
+        match service.rearm_lost_alarms().await {
+            Ok(0) => {}
+            Ok(rearmed) => warn!(rearmed, "set lost renewal alarms again"),
+            Err(error) => warn!(%error, "looking for lost renewal alarms failed"),
         }
     }
 }
