@@ -75,6 +75,7 @@ pub struct Metrics {
     acme_duration: Histograms<Labels2>,
     certificate_jobs: Family<Labels, Gauge>,
     acme_cooldowns: Counter,
+    renewal_alarms_rearmed: Counter,
     dns_records: Family<Labels, Counter>,
     certificates_expiring: Gauge,
 }
@@ -134,6 +135,7 @@ impl Metrics {
             acme_duration: Family::new_with_constructor(acme_histogram),
             certificate_jobs: Family::default(),
             acme_cooldowns: Counter::default(),
+            renewal_alarms_rearmed: Counter::default(),
             dns_records: Family::default(),
             certificates_expiring: Gauge::default(),
         };
@@ -298,6 +300,11 @@ impl Metrics {
             "acme_cooldowns",
             "CA cool-downs this machine started: new issuance paused after the CA kept failing or rate limited",
             metrics.acme_cooldowns.clone(),
+        );
+        r.register(
+            "renewal_alarms_rearmed",
+            "Renewal alarms the periodic sweep found lost (an active tunnel with a ready certificate, no renewal running and no alarm) and set again",
+            metrics.renewal_alarms_rearmed.clone(),
         );
         r.register(
             "acme_dns_records",
@@ -768,6 +775,10 @@ pub fn dns_record(event: &'static str) {
 
 pub fn acme_cooldown() {
     get().acme_cooldowns.inc();
+}
+
+pub fn renewal_alarm_rearmed() {
+    get().renewal_alarms_rearmed.inc();
 }
 
 pub fn set_certificate_jobs(pending: u64, failed: u64) {

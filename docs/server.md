@@ -498,6 +498,14 @@ against the same budget.
   certificate) before due first issuance, and first issuance never takes the
   last of a machine's `ISSUANCE_CONCURRENCY` slots, so a flood of new
   certificates cannot hold up renewals.
+- **Renewal alarms are never lost**: taking a due alarm moves it an hour out
+  (`store::ALARM_LEASE_MS`) instead of clearing it, and handling it sets the
+  next one or clears it (idle or deleted tunnels), so an error or a restart
+  mid-batch makes it fire again; a failed alarm is retried in an hour. While a
+  renewal runs, its alarm restarts it once it is stale. Every 3 hours (at a
+  random point) each machine also sets an alarm again for any active tunnel
+  with a ready certificate, no renewal running and no alarm
+  (`Service::rearm_lost_alarms`, `opentunnel_renewal_alarms_rearmed_total`).
 - **Renewals spread**: a tunnel's renewal is due 30 days before its
   certificate expires plus a stable offset of up to a day from its ID
   (`service::renew_at`). ZeroSSL certificates all expire at 23:59:59 UTC, so
@@ -571,6 +579,7 @@ every 15 s into its managed Prometheus, which adds `app`, `region`, `host` and
 | `opentunnel_acme_failures_total` | counter | `kind`, `class` (`network`, `timeout`, `http_5xx`, `http_429`, `bad_body`, `nonce`, `bad_nonce`, `authz_pending`, `dns`, `rejected`, `other`) | every failed attempt |
 | `opentunnel_acme_issuance_duration_seconds` | histogram | `kind`, `outcome` | one attempt |
 | `opentunnel_acme_cooldowns_total` | counter | | CA cool-downs this machine started ([Limits](#limits)) |
+| `opentunnel_renewal_alarms_rearmed_total` | counter | | Lost renewal alarms the periodic sweep set again (an active tunnel with a ready certificate, no renewal running and no alarm); should stay 0 |
 | `opentunnel_acme_dns_records_total` | counter | `event` (`created`, `deleted`, `delete_failed`, `swept`) | DNS-01 challenge TXT records; `swept`: leftovers the periodic sweep deleted |
 | `opentunnel_certificate_jobs` | gauge | `status` (`pending`, `failed`: in the last 24 h) | the whole database, refreshed every minute on every machine (so take `max`, not `sum`) |
 | `opentunnel_certificates_expiring` | gauge | | ready certificates of tunnels with a bridge here that expire within 14 days |

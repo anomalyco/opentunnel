@@ -1201,35 +1201,92 @@ impl Service {
     }
 
     /// The renewal alarm: renews the certificate of active tunnels shortly before it expires.
+    /// A taken alarm stays leased (`store::ALARM_LEASE_MS`) until this sets the next one or clears it, so an
+    /// error leaves it to fire again.
     pub async fn alarm(&self, id: &str) -> Result<()> {
         let entry = self.entry(id);
         let mut state = self.lock_fresh(&entry).await?;
         let Some(record) = state.record().cloned() else {
-            return Ok(());
+            return self.set_alarm(id, None).await;
         };
         let Some(expiry) = record.ready_expiry().and_then(parse_iso) else {
-            return Ok(());
+            return self.set_alarm(id, None).await;
         };
         let now = self.now();
-        if let Some(renewal) = &record.renewal
-            && parse_iso(&renewal.started_at)
-                .is_some_and(|started| now.saturating_sub(started) < RENEWAL_STALE_MS)
+        if let Some(started) = record
+            .renewal
+            .as_ref()
+            .and_then(|renewal| parse_iso(&renewal.started_at))
+            && now.saturating_sub(started) < RENEWAL_STALE_MS
         {
-            return Ok(());
+            // Its result sets the next alarm; this one restarts it if it is lost.
+            return self
+                .set_alarm(id, Some(started + RENEWAL_STALE_MS + MINUTE_MS))
+                .await;
         }
         if renew_at(&record.id, expiry) > now {
             return self.schedule_renewal(&record).await;
         }
         if !self.is_active(&state, &record) {
-            return Ok(());
+            // Idle tunnels expire; attaching again renews or schedules one.
+            return self.set_alarm(id, None).await;
         }
         self.start_renewal(&mut state, record).await
+    }
+
+    /// Sets the renewal alarm again for tunnels that lost theirs: live and active, with a ready certificate,
+    /// no renewal running and no alarm (an alarm taken by an older version whose handling failed). Due ones are
+    /// spread over the next hour. Returns how many were set.
+    pub async fn rearm_lost_alarms(&self) -> Result<usize> {
+        const PAGE: usize = 1_000;
+        let mut after = String::new();
+        let mut rearmed = 0;
+        loop {
+            let page = self.store.ready_tunnels_without_alarm(&after, PAGE).await?;
+            let Some(last) = page.last() else {
+                break;
+            };
+            after = last.id.clone();
+            let full = page.len() == PAGE;
+            for record in page {
+                let now = self.now();
+                let Some(expiry) = record.ready_expiry().and_then(parse_iso) else {
+                    continue;
+                };
+                let renewing = record.renewal.as_ref().is_some_and(|renewal| {
+                    parse_iso(&renewal.started_at)
+                        .is_some_and(|started| now.saturating_sub(started) < RENEWAL_STALE_MS)
+                });
+                let active = record
+                    .last_connected_at
+                    .as_deref()
+                    .and_then(parse_iso)
+                    .is_some_and(|connected| now.saturating_sub(connected) < ACTIVE_WINDOW_MS);
+                if record.is_deleted() || record.certificate_csr.is_none() || renewing || !active {
+                    continue;
+                }
+                let spread = MINUTE_MS + (retry::jitter() * HOUR_MS as f64) as u64;
+                let at = renew_at(&record.id, expiry).max(now + spread);
+                if self.store.set_alarm_if_unset(&record.id, at).await? {
+                    warn!(tunnel = %record.id, at, "set a lost renewal alarm again");
+                    crate::metrics::renewal_alarm_rearmed();
+                    rearmed += 1;
+                }
+            }
+            if !full {
+                break;
+            }
+        }
+        if rearmed > 0 {
+            self.alarms.notify_one();
+        }
+        Ok(rearmed)
     }
 
     /// Issues a new certificate from the stored CSR; the current one serves until it is ready.
     async fn start_renewal(&self, state: &mut EntryState, record: StoredTunnel) -> Result<()> {
         if record.certificate_csr.is_none() {
-            return Ok(());
+            return self.set_alarm(&record.id, None).await;
         }
         let certificate_id = format!("cert_{}", uuid());
         let renewing = StoredTunnel {
@@ -1240,6 +1297,9 @@ impl Service {
             ..record.clone()
         };
         self.save(state, renewing.clone()).await?;
+        // The renewal's result sets the next alarm; this one restarts it if it is lost.
+        self.set_alarm(&record.id, Some(self.now() + RENEWAL_STALE_MS + MINUTE_MS))
+            .await?;
         if let Err(error) = self.ensure_issuance(&renewing, JobKind::Renew).await {
             warn!(tunnel = %record.id, %error, "failed to start certificate renewal");
             self.analytics.publish(
@@ -2203,6 +2263,109 @@ mod tests {
             Some(renew_at("abcdefghijkl", renewed_expiry))
         );
         assert_eq!(harness.events("certificate.renewed").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_failed_alarm_fires_again_in_an_hour() {
+        let Some(harness) = Harness::new().await else {
+            return;
+        };
+        harness.tunnel(T0 + 10 * DAY_MS, Some(T0)).await;
+        harness
+            .service
+            .store
+            .set_alarm("abcdefghijkl", Some(T0))
+            .await
+            .unwrap();
+        // A record that cannot be read makes the alarm fail.
+        harness
+            .service
+            .store
+            .execute_raw("UPDATE tunnels SET record = '{' WHERE id = 'abcdefghijkl'")
+            .await
+            .unwrap();
+        assert_eq!(
+            crate::jobs::fire_due_alarms(&harness.service)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(harness.alarm().await, Some(T0 + RENEWAL_RETRY_MS));
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_alarm_fires_again_after_its_lease() {
+        let Some(harness) = Harness::new().await else {
+            return;
+        };
+        harness.tunnel(T0 + 10 * DAY_MS, Some(T0)).await;
+        harness
+            .service
+            .store
+            .set_alarm("abcdefghijkl", Some(T0))
+            .await
+            .unwrap();
+        // Taken, then the machine stops before handling it.
+        assert_eq!(
+            harness.service.store.take_due_alarms(T0).await.unwrap(),
+            vec!["abcdefghijkl".to_owned()]
+        );
+        assert!(harness.record().await.renewal.is_none());
+        harness.advance(crate::store::ALARM_LEASE_MS);
+        assert_eq!(
+            crate::jobs::fire_due_alarms(&harness.service)
+                .await
+                .unwrap(),
+            1
+        );
+        assert!(harness.record().await.renewal.is_some());
+        // While the renewal runs, an alarm restarts it if it is lost.
+        let now = T0 + crate::store::ALARM_LEASE_MS;
+        assert_eq!(
+            harness.alarm().await,
+            Some(now + RENEWAL_STALE_MS + MINUTE_MS)
+        );
+    }
+
+    #[tokio::test]
+    async fn sets_lost_renewal_alarms_again() {
+        let Some(harness) = Harness::new().await else {
+            return;
+        };
+        // Due, active, and its alarm lost.
+        harness.tunnel(T0 + 10 * DAY_MS, Some(T0)).await;
+        assert_eq!(harness.alarm().await, None);
+        assert_eq!(harness.service.rearm_lost_alarms().await.unwrap(), 1);
+        let alarm = harness.alarm().await.unwrap();
+        assert!((T0 + MINUTE_MS..=T0 + MINUTE_MS + HOUR_MS).contains(&alarm));
+        assert_eq!(harness.service.rearm_lost_alarms().await.unwrap(), 0);
+
+        // Not due yet: its usual renewal time.
+        harness
+            .service
+            .store
+            .set_alarm("abcdefghijkl", None)
+            .await
+            .unwrap();
+        harness.tunnel(T0 + 80 * DAY_MS, Some(T0)).await;
+        assert_eq!(harness.service.rearm_lost_alarms().await.unwrap(), 1);
+        assert_eq!(
+            harness.alarm().await,
+            Some(renew_at("abcdefghijkl", T0 + 80 * DAY_MS))
+        );
+
+        // Idle tunnels are left to expire.
+        harness
+            .service
+            .store
+            .set_alarm("abcdefghijkl", None)
+            .await
+            .unwrap();
+        harness
+            .tunnel(T0 + 10 * DAY_MS, Some(T0 - 91 * DAY_MS))
+            .await;
+        assert_eq!(harness.service.rearm_lost_alarms().await.unwrap(), 0);
+        assert_eq!(harness.alarm().await, None);
     }
 
     #[tokio::test]

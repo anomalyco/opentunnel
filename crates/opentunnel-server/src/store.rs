@@ -24,6 +24,9 @@ use crate::record::StoredTunnel;
 /// dropped without a new version where servers of the previous version do not depend on them (a rollback, or one
 /// of them restarting during a deploy, still starts).
 const SCHEMA_VERSION: i64 = 2;
+/// A taken alarm moves this far out instead of being cleared, so one whose handling fails or is interrupted (an
+/// error, a restart) fires again rather than being lost. Handling it sets the next alarm or clears it.
+pub const ALARM_LEASE_MS: u64 = 60 * 60 * 1000;
 
 const SCHEMA: &[&str] = &[
     r#"CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -885,8 +888,55 @@ impl Store {
         .await
     }
 
-    /// Clears and returns the alarms due at `now`, like a Durable Object alarm firing once. Each alarm is
-    /// cleared only if it is still the one that was read, so concurrent callers never both take it.
+    /// Runs a statement as is, for tests that need a row no code path writes.
+    #[cfg(test)]
+    pub async fn execute_raw(&self, sql: &'static str) -> Result<()> {
+        sqlx::query(sql).execute(&self.pool).await.map_err(db)?;
+        Ok(())
+    }
+
+    /// Sets the alarm of `id` to `at` unless it has one. Returns whether it was set.
+    pub async fn set_alarm_if_unset(&self, id: &str, at: u64) -> Result<bool> {
+        timed("set_alarm_if_unset", async {
+            let set =
+                sqlx::query("UPDATE tunnels SET alarm_at = ? WHERE id = ? AND alarm_at IS NULL")
+                    .bind(at as i64)
+                    .bind(id)
+                    .execute(&self.pool)
+                    .await
+                    .map_err(db)?;
+            Ok(set.rows_affected() == 1)
+        })
+        .await
+    }
+
+    /// Up to `limit` live tunnels with IDs after `after`, in ID order, that have a ready certificate and no
+    /// alarm: the candidates for a lost renewal alarm.
+    pub async fn ready_tunnels_without_alarm(
+        &self,
+        after: &str,
+        limit: usize,
+    ) -> Result<Vec<StoredTunnel>> {
+        timed("ready_tunnels_without_alarm", async {
+            let rows: Vec<String> = sqlx::query_scalar(
+                "SELECT record FROM tunnels WHERE alarm_at IS NULL AND deleted = 0 AND id > ? \
+                 AND JSON_UNQUOTE(JSON_EXTRACT(record, '$.certificate.state.type')) = 'ready' \
+                 ORDER BY id LIMIT ?",
+            )
+            .bind(after)
+            .bind(limit as i64)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db)?;
+            rows.iter()
+                .map(|row| serde_json::from_str(row).context("decoding a stored tunnel"))
+                .collect()
+        })
+        .await
+    }
+
+    /// Takes and returns the alarms due at `now`, like a Durable Object alarm firing once: each moves
+    /// `ALARM_LEASE_MS` out, only if it is still the one that was read, so concurrent callers never both take it.
     pub async fn take_due_alarms(&self, now: u64) -> Result<Vec<String>> {
         Ok(self.take_due_alarms_and_next(now).await?.0)
     }
@@ -912,7 +962,8 @@ impl Store {
             let mut taken = Vec::with_capacity(due.len());
             for (id, alarm) in due {
                 let cleared =
-                    sqlx::query("UPDATE tunnels SET alarm_at = NULL WHERE id = ? AND alarm_at = ?")
+                    sqlx::query("UPDATE tunnels SET alarm_at = ? WHERE id = ? AND alarm_at = ?")
+                        .bind((now + ALARM_LEASE_MS) as i64)
                         .bind(&id)
                         .bind(alarm)
                         .execute(&self.pool)
@@ -2131,6 +2182,11 @@ mod tests {
             store.take_due_alarms_and_next(100).await.unwrap(),
             (vec![], Some(300))
         );
+        // Taken, it fires again after the lease unless its handling sets or clears it.
+        assert_eq!(
+            store.alarm("tunnel000001").await.unwrap(),
+            Some(100 + ALARM_LEASE_MS)
+        );
     }
 
     #[tokio::test]
@@ -2147,9 +2203,14 @@ mod tests {
         let mut taken = first.unwrap();
         taken.extend(second.unwrap());
         taken.sort();
+        assert_eq!(taken.len(), 20);
         taken.dedup();
         assert_eq!(taken.len(), 20);
-        assert_eq!(store.next_alarm().await.unwrap(), None);
+        // Each is leased, not cleared.
+        assert_eq!(
+            store.next_alarm().await.unwrap(),
+            Some(200 + ALARM_LEASE_MS)
+        );
     }
 
     #[tokio::test]
