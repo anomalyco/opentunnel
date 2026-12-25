@@ -375,31 +375,6 @@ fn renewal_due(expiry: &str) -> bool {
         .is_none_or(|remaining| remaining < RENEWAL_WINDOW)
 }
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn renewal_due() {
-        assert!(!super::renewal_due("2099-01-04T23:59:59.000Z"));
-        assert!(super::renewal_due("2020-01-04T23:59:59.000Z"));
-        assert!(super::renewal_due("not a date"));
-    }
-
-    #[test]
-    fn connect_errors_name_the_status() {
-        let response = tokio_tungstenite::tungstenite::http::Response::builder()
-            .status(525)
-            .body(Some(b"<html>error code: 525</html>".to_vec()))
-            .unwrap();
-        let error = super::connect_error(tokio_tungstenite::tungstenite::Error::Http(Box::new(
-            response,
-        )));
-        assert_eq!(
-            error.to_string(),
-            "bridge error: Cloudflare 525: the SSL handshake with the server failed (HTTP 525)"
-        );
-    }
-}
-
 struct Supervisor {
     api: Api,
     identity: Arc<Identity>,
@@ -928,4 +903,29 @@ enum ChannelError {
     Connect(std::io::Error),
     #[error("{0}")]
     Io(std::io::Error),
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn renewal_due() {
+        assert!(!super::renewal_due("2099-01-04T23:59:59.000Z"));
+        assert!(super::renewal_due("2020-01-04T23:59:59.000Z"));
+        assert!(super::renewal_due("not a date"));
+    }
+
+    #[test]
+    fn connect_errors_name_the_status() {
+        let response = tokio_tungstenite::tungstenite::http::Response::builder()
+            .status(525)
+            .body(Some(b"<html>error code: 525</html>".to_vec()))
+            .unwrap();
+        let error = super::connect_error(tokio_tungstenite::tungstenite::Error::Http(Box::new(
+            response,
+        )));
+        assert_eq!(
+            error.to_string(),
+            "bridge error: Cloudflare 525: the SSL handshake with the server failed (HTTP 525)"
+        );
+    }
 }
