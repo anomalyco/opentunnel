@@ -235,7 +235,14 @@ sqlx's own release ping and its closes have no limit and wait on the TLS stream
 to read, so until 2026-12-09 every statement `timed` gave up on over a socket
 that had stopped answering kept its pool slot forever: machines in `fra` and
 `lhr` leaked all 50 over about a day, answered every statement `storage timed
-out` until restarted, and their clients drifted to `cdg`. A machine whose
+out` until restarted, and their clients drifted to `cdg`. sqlx 0.9.0 also
+waited on the read when closing a connection (a flush with nothing left to
+write waited for the peer to send something, and a close flushes first), so
+every connection closed after its 30 minutes or its idle minute kept its slot
+forever whenever PlanetScale's edge did not hang up after `COM_QUIT`: on
+2026-12-25 `lhr`, `nrt` and `cdg` leaked their pools in steps 30 minutes apart,
+with the sockets still established and nothing queued. sqlx 0.9.1 only writes
+out pending TLS records on a flush. A machine whose
 `opentunnel_db_pool_connections{state="in_use"}` stays at the pool size has
 that or a database outage.
 
