@@ -44,7 +44,7 @@ const binary = build.Build("opentunnel-server", {
 const domain =
   thermite.stage === "production"
     ? "opentunnel.xyz"
-    : "opentunnel.dev.inferno.anoma.ly"
+    : "opentunnel.inferno.dev.anoma.ly"
 
 const app = inferno.App("opentunnel", {
   artifact: { path: binary.path, hash: binary.hash },
