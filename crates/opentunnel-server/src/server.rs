@@ -161,7 +161,7 @@ impl Server {
                             .acme_eab_hmac_key
                             .clone()
                             .filter(|value| !value.is_empty()),
-                        account_key_jwk: config.acme_account_key_jwk.clone(),
+                        account_key_jwk: config.configured_acme_account_key_jwk()?,
                         dns_propagation_timeout: Duration::from_millis(
                             config.acme_dns_propagation_timeout_ms,
                         ),

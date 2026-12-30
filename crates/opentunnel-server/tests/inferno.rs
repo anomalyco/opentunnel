@@ -95,6 +95,39 @@ fn tls_cert_and_key_pem_config() {
     resolver.install(&loaded_cert, &loaded_key).unwrap();
     assert!(resolver.is_installed());
 
+    // Single-line base64-encoded PEMs and ACME JWK are decoded transparently.
+    {
+        use base64::Engine as _;
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let cert_b64 = b64.encode(&cert_pem);
+        let key_b64 = b64.encode(&key_pem);
+        let jwk = r#"{"kty":"EC","crv":"P-256"}"#;
+        let jwk_b64 = b64.encode(jwk);
+        let b64_cfg = parse_config(&[
+            "--tls-cert-pem",
+            &cert_b64,
+            "--tls-key-pem",
+            &key_b64,
+            "--acme-account-key-jwk",
+            &jwk_b64,
+        ]);
+        assert_eq!(
+            b64_cfg.configured_tls_certificate().unwrap(),
+            Some((cert_pem.clone(), key_pem.clone()))
+        );
+        assert_eq!(
+            b64_cfg.configured_acme_account_key_jwk().unwrap(),
+            Some(jwk.to_owned())
+        );
+        let raw_jwk_cfg = parse_config(&["--acme-account-key-jwk", jwk]);
+        assert_eq!(
+            raw_jwk_cfg.configured_acme_account_key_jwk().unwrap(),
+            Some(jwk.to_owned())
+        );
+        let bad_cfg = parse_config(&["--acme-account-key-jwk", "not!valid!base64"]);
+        assert!(bad_cfg.configured_acme_account_key_jwk().is_err());
+    }
+
     // One-sided and conflicting flags are rejected by clap.
     assert!(try_parse_config(&["--tls-cert-pem", &cert_pem]).is_err());
     assert!(try_parse_config(&["--tls-key-pem", &key_pem]).is_err());

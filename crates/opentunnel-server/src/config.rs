@@ -334,6 +334,21 @@ pub enum DnsKind {
     Challtestsrv,
 }
 
+/// Decodes an env value passed either verbatim (starting with `raw_prefix`, e.g. `"-----"` for PEM or `"{"` for
+/// JSON) or as single-line standard base64, avoiding newline/quote escaping issues in env transports.
+fn decode_raw_or_base64(value: &str, raw_prefix: &str, name: &str) -> anyhow::Result<String> {
+    use anyhow::Context as _;
+    use base64::Engine as _;
+    let trimmed = value.trim();
+    if trimmed.starts_with(raw_prefix) {
+        return Ok(value.to_owned());
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(trimmed)
+        .with_context(|| format!("{name} is neither raw ({raw_prefix}...) nor valid base64"))?;
+    String::from_utf8(bytes).with_context(|| format!("{name} base64 is not valid UTF-8"))
+}
+
 /// Default internal port for `INTERNAL_LISTEN=auto` when `MESH_PORTS` is unset (`blue` = 9000, `green` = 9001).
 const DEFAULT_INTERNAL_PORT: u16 = 9000;
 
@@ -464,8 +479,18 @@ impl Config {
         }
     }
 
+    /// Returns `ACME_ACCOUNT_KEY_JWK`, accepting either raw JSON (`{...}`) or standard base64-encoded JSON.
+    pub fn configured_acme_account_key_jwk(&self) -> anyhow::Result<Option<String>> {
+        self.acme_account_key_jwk
+            .as_deref()
+            .filter(|value| !value.is_empty())
+            .map(|value| decode_raw_or_base64(value, "{", "ACME_ACCOUNT_KEY_JWK"))
+            .transpose()
+    }
+
     /// Loads the configured static API-domain certificate and private key PEM, from `TLS_CERT_PEM`/`TLS_KEY_PEM`
-    /// or `TLS_CERT_FILE`/`TLS_KEY_FILE`. Returns `Ok(None)` when neither is set.
+    /// (raw PEM or standard base64-encoded PEM) or `TLS_CERT_FILE`/`TLS_KEY_FILE`. Returns `Ok(None)` when neither
+    /// is set.
     pub fn configured_tls_certificate(&self) -> anyhow::Result<Option<(String, String)>> {
         use anyhow::Context as _;
         let cert_pem = self
@@ -483,7 +508,12 @@ impl Config {
                     "set either TLS_CERT_PEM/TLS_KEY_PEM or TLS_CERT_FILE/TLS_KEY_FILE, not both"
                 )
             }
-            (Some(cert), Some(key)) => return Ok(Some((cert.to_owned(), key.to_owned()))),
+            (Some(cert), Some(key)) => {
+                return Ok(Some((
+                    decode_raw_or_base64(cert, "-----", "TLS_CERT_PEM")?,
+                    decode_raw_or_base64(key, "-----", "TLS_KEY_PEM")?,
+                )));
+            }
             (Some(_), None) | (None, Some(_)) => {
                 anyhow::bail!("TLS_CERT_PEM and TLS_KEY_PEM must both be set")
             }

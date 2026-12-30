@@ -8,6 +8,9 @@
 //
 // Set each stage's runtime secrets once before applying:
 //   thermite secret set <NAME> --stage <dev|production> < value
+// Note: pass ACME_ACCOUNT_KEY_JWK, TLS_CERT_PEM, and TLS_KEY_PEM as single-line base64 (`base64 -w0`)
+// under thermite 0.0.7, which only escapes sealed secrets once across nested JSON.stringify calls.
+// opentunnel-server accepts both raw PEM/JSON and standard base64 for those three variables.
 
 const build = thermite.plugin("thermite:build", {})
 const inferno = thermite.plugin("github.com/anomalyco/inferno/thermite")
