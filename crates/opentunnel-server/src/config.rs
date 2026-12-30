@@ -53,6 +53,28 @@ pub struct Config {
     #[arg(long, env = "TLS_KEY_FILE", requires = "tls_cert_file")]
     pub tls_key_file: Option<PathBuf>,
 
+    /// Serve this PEM certificate chain for the domain instead of issuing one (alternative to `TLS_CERT_FILE`).
+    #[arg(
+        long,
+        env = "TLS_CERT_PEM",
+        requires = "tls_key_pem",
+        conflicts_with_all = ["tls_cert_file", "tls_key_file"],
+        allow_hyphen_values = true,
+        hide_env_values = true
+    )]
+    pub tls_cert_pem: Option<String>,
+
+    /// PEM private key matching `TLS_CERT_PEM`.
+    #[arg(
+        long,
+        env = "TLS_KEY_PEM",
+        requires = "tls_cert_pem",
+        conflicts_with_all = ["tls_cert_file", "tls_key_file"],
+        allow_hyphen_values = true,
+        hide_env_values = true
+    )]
+    pub tls_key_pem: Option<String>,
+
     /// Who signs certificates. `local` is an INSECURE built-in CA for development and tests.
     #[arg(long, env = "ISSUER", value_enum, default_value = "acme")]
     pub issuer: IssuerKind,
@@ -178,10 +200,32 @@ pub struct Config {
     #[arg(long, env = "FLY_APP_NAME")]
     pub fly_app_name: Option<String>,
 
-    /// A DNS name whose addresses are the other machines (at this machine's internal port); `off` disables it.
-    /// Defaults to `<FLY_APP_NAME>.internal`.
+    /// Node hostname on Inferno; used for the machine ID when `FLY_MACHINE_ID` is unset.
+    #[arg(long, env = "INFERNO_HOSTNAME")]
+    pub inferno_hostname: Option<String>,
+
+    /// Blue/green deploy slot on Inferno (`blue` or `green`); appended to `INFERNO_HOSTNAME` for the machine ID
+    /// and selects the slot's port from `MESH_PORTS` (and offsets `METRICS_LISTEN` by +1 on `green`).
+    #[arg(long, env = "INFERNO_SLOT")]
+    pub inferno_slot: Option<String>,
+
+    /// Region on Inferno; used when `FLY_REGION` is unset.
+    #[arg(long, env = "INFERNO_REGION")]
+    pub inferno_region: Option<String>,
+
+    /// WireGuard mesh address on Inferno; used when `FLY_PRIVATE_IP` is unset.
+    #[arg(long, env = "INFERNO_MESH_IP")]
+    pub inferno_mesh_ip: Option<std::net::IpAddr>,
+
+    /// A DNS name whose addresses are the other machines (at this machine's internal port, or each port in
+    /// `MESH_PORTS`); `off` disables it. Defaults to `<FLY_APP_NAME>.internal`.
     #[arg(long, env = "MESH_DNS")]
     pub mesh_dns: Option<String>,
+
+    /// Ports probed on every IP resolved from `MESH_DNS` (comma-separated, e.g. `9000,9001` for blue/green slots
+    /// on the same host). When `INFERNO_SLOT` is set, `blue` binds the first port and `green` the second.
+    #[arg(long, env = "MESH_PORTS", value_delimiter = ',')]
+    pub mesh_ports: Vec<u16>,
 
     /// Other machines' internal addresses (`host:port`, comma-separated), in addition to `MESH_DNS`.
     #[arg(long, env = "MESH_PEERS", value_delimiter = ',')]
@@ -290,7 +334,206 @@ pub enum DnsKind {
     Challtestsrv,
 }
 
+/// Decodes an env value passed either verbatim (starting with `raw_prefix`, e.g. `"-----"` for PEM or `"{"` for
+/// JSON) or as single-line standard base64, avoiding newline/quote escaping issues in env transports.
+fn decode_raw_or_base64(value: &str, raw_prefix: &str, name: &str) -> anyhow::Result<String> {
+    use anyhow::Context as _;
+    use base64::Engine as _;
+    let trimmed = value.trim();
+    if trimmed.starts_with(raw_prefix) {
+        return Ok(value.to_owned());
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(trimmed)
+        .with_context(|| format!("{name} is neither raw ({raw_prefix}...) nor valid base64"))?;
+    String::from_utf8(bytes).with_context(|| format!("{name} base64 is not valid UTF-8"))
+}
+
+/// Default internal port for `INTERNAL_LISTEN=auto` when `MESH_PORTS` is unset (`blue` = 9000, `green` = 9001).
+const DEFAULT_INTERNAL_PORT: u16 = 9000;
+
+/// Resolves the machine ID from Fly or Inferno environment values: `FLY_MACHINE_ID`, else
+/// `<INFERNO_HOSTNAME>-<INFERNO_SLOT>` (or `<INFERNO_HOSTNAME>` when `INFERNO_SLOT` is unset).
+pub fn machine_id_from(
+    fly_machine_id: Option<&str>,
+    inferno_hostname: Option<&str>,
+    inferno_slot: Option<&str>,
+) -> Option<String> {
+    if let Some(id) = fly_machine_id.filter(|value| !value.is_empty()) {
+        return Some(id.to_owned());
+    }
+    let host = inferno_hostname.filter(|value| !value.is_empty())?;
+    match inferno_slot.filter(|value| !value.is_empty()) {
+        Some(slot) => Some(format!("{host}-{slot}")),
+        None => Some(host.to_owned()),
+    }
+}
+
 impl Config {
+    /// This instance's machine ID, falling back from `FLY_MACHINE_ID` to `INFERNO_HOSTNAME` (+ `INFERNO_SLOT`).
+    pub fn resolved_machine_id(&self) -> Option<String> {
+        machine_id_from(
+            self.machine_id.as_deref(),
+            self.inferno_hostname.as_deref(),
+            self.inferno_slot.as_deref(),
+        )
+    }
+
+    /// This instance's region, falling back from `FLY_REGION` to `INFERNO_REGION`, else `"local"`.
+    pub fn resolved_region(&self) -> &str {
+        if !self.region.is_empty() && self.region != "local" {
+            return &self.region;
+        }
+        self.inferno_region
+            .as_deref()
+            .filter(|value| !value.is_empty())
+            .unwrap_or("local")
+    }
+
+    /// This instance's private mesh IP, falling back from `FLY_PRIVATE_IP` to `INFERNO_MESH_IP`.
+    pub fn resolved_private_ip(&self) -> Option<std::net::IpAddr> {
+        self.private_ip.or(self.inferno_mesh_ip)
+    }
+
+    /// `0` for `blue`, `1` for `green`, `None` when `INFERNO_SLOT` is unset.
+    pub fn slot_index(&self) -> anyhow::Result<Option<usize>> {
+        match self.inferno_slot.as_deref() {
+            None | Some("") => Ok(None),
+            Some("blue") => Ok(Some(0)),
+            Some("green") => Ok(Some(1)),
+            Some(other) => anyhow::bail!("unknown INFERNO_SLOT {other:?} (expected blue or green)"),
+        }
+    }
+
+    fn slot_mesh_port(&self, index: usize) -> anyhow::Result<u16> {
+        if self.mesh_ports.is_empty() {
+            return DEFAULT_INTERNAL_PORT
+                .checked_add(u16::try_from(index).unwrap_or(u16::MAX))
+                .ok_or_else(|| anyhow::anyhow!("internal port overflow for slot {index}"));
+        }
+        self.mesh_ports.get(index).copied().ok_or_else(|| {
+            anyhow::anyhow!(
+                "MESH_PORTS has {} port(s), need at least {} for INFERNO_SLOT={}",
+                self.mesh_ports.len(),
+                index + 1,
+                self.inferno_slot.as_deref().unwrap_or("")
+            )
+        })
+    }
+
+    /// Resolves `INTERNAL_LISTEN` to the socket address to bind, applying `FLY_PRIVATE_IP` / `INFERNO_MESH_IP`
+    /// and `INFERNO_SLOT` + `MESH_PORTS` selection.
+    pub async fn resolve_internal_listen(&self) -> anyhow::Result<Option<SocketAddr>> {
+        use anyhow::Context as _;
+        let configured = self.internal_listen.as_str();
+        match configured {
+            "" | "off" => Ok(None),
+            "auto" => {
+                let ip = self
+                    .resolved_private_ip()
+                    .context("INTERNAL_LISTEN=auto requires INFERNO_MESH_IP or FLY_PRIVATE_IP")?;
+                let index = self.slot_index()?.unwrap_or(0);
+                let port = self.slot_mesh_port(index)?;
+                Ok(Some(SocketAddr::new(ip, port)))
+            }
+            _ => {
+                let mut address = tokio::net::lookup_host(configured)
+                    .await
+                    .with_context(|| format!("INTERNAL_LISTEN {configured}"))?
+                    .next()
+                    .with_context(|| format!("INTERNAL_LISTEN {configured} has no address"))?;
+                // On Fly and Inferno, the private network only: never every interface.
+                if address.ip().is_unspecified()
+                    && let Some(private) = self.resolved_private_ip()
+                {
+                    address.set_ip(private);
+                }
+                if let Some(index) = self.slot_index()?
+                    && !self.mesh_ports.is_empty()
+                    && address.port() != 0
+                {
+                    address.set_port(self.slot_mesh_port(index)?);
+                }
+                Ok(Some(address))
+            }
+        }
+    }
+
+    /// Resolves `METRICS_LISTEN`, offsetting the port by +1 on `INFERNO_SLOT=green` so `blue` and `green` never
+    /// collide during a rollout on the same host.
+    pub fn resolved_metrics_listen(&self) -> anyhow::Result<Option<SocketAddr>> {
+        use anyhow::Context as _;
+        match self.metrics_listen.as_str() {
+            "" | "off" => Ok(None),
+            raw => {
+                let mut address: SocketAddr = raw.parse().context("METRICS_LISTEN")?;
+                if self.slot_index()? == Some(1) && address.port() != 0 {
+                    let port = address
+                        .port()
+                        .checked_add(1)
+                        .context("METRICS_LISTEN port overflow for INFERNO_SLOT=green")?;
+                    address.set_port(port);
+                }
+                Ok(Some(address))
+            }
+        }
+    }
+
+    /// Returns `ACME_ACCOUNT_KEY_JWK`, accepting either raw JSON (`{...}`) or standard base64-encoded JSON.
+    pub fn configured_acme_account_key_jwk(&self) -> anyhow::Result<Option<String>> {
+        self.acme_account_key_jwk
+            .as_deref()
+            .filter(|value| !value.is_empty())
+            .map(|value| decode_raw_or_base64(value, "{", "ACME_ACCOUNT_KEY_JWK"))
+            .transpose()
+    }
+
+    /// Loads the configured static API-domain certificate and private key PEM, from `TLS_CERT_PEM`/`TLS_KEY_PEM`
+    /// (raw PEM or standard base64-encoded PEM) or `TLS_CERT_FILE`/`TLS_KEY_FILE`. Returns `Ok(None)` when neither
+    /// is set.
+    pub fn configured_tls_certificate(&self) -> anyhow::Result<Option<(String, String)>> {
+        use anyhow::Context as _;
+        let cert_pem = self
+            .tls_cert_pem
+            .as_deref()
+            .filter(|value| !value.is_empty());
+        let key_pem = self
+            .tls_key_pem
+            .as_deref()
+            .filter(|value| !value.is_empty());
+        let has_files = self.tls_cert_file.is_some() || self.tls_key_file.is_some();
+        match (cert_pem, key_pem) {
+            (Some(_), Some(_)) if has_files => {
+                anyhow::bail!(
+                    "set either TLS_CERT_PEM/TLS_KEY_PEM or TLS_CERT_FILE/TLS_KEY_FILE, not both"
+                )
+            }
+            (Some(cert), Some(key)) => {
+                return Ok(Some((
+                    decode_raw_or_base64(cert, "-----", "TLS_CERT_PEM")?,
+                    decode_raw_or_base64(key, "-----", "TLS_KEY_PEM")?,
+                )));
+            }
+            (Some(_), None) | (None, Some(_)) => {
+                anyhow::bail!("TLS_CERT_PEM and TLS_KEY_PEM must both be set")
+            }
+            (None, None) => {}
+        }
+        match (&self.tls_cert_file, &self.tls_key_file) {
+            (Some(certificate), Some(key)) => {
+                let chain = std::fs::read_to_string(certificate)
+                    .with_context(|| format!("reading {}", certificate.display()))?;
+                let key = std::fs::read_to_string(key)
+                    .with_context(|| format!("reading {}", key.display()))?;
+                Ok(Some((chain, key)))
+            }
+            (Some(_), None) | (None, Some(_)) => {
+                anyhow::bail!("TLS_CERT_FILE and TLS_KEY_FILE must both be set")
+            }
+            (None, None) => Ok(None),
+        }
+    }
+
     pub fn mesh(&self) -> crate::mesh::MeshConfig {
         let ms = |value: u64| std::time::Duration::from_millis(value.max(1));
         let dns = match self.mesh_dns.as_deref() {
@@ -309,6 +552,7 @@ impl Config {
         };
         crate::mesh::MeshConfig {
             dns,
+            ports: self.mesh_ports.clone(),
             peers: self
                 .mesh_peers
                 .iter()

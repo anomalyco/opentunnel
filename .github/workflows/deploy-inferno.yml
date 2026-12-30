@@ -1,0 +1,90 @@
+name: Deploy to Inferno
+
+on:
+  workflow_dispatch:
+    inputs:
+      stage:
+        description: Inferno stage to deploy to
+        required: true
+        default: dev
+        type: choice
+        options:
+          - dev
+          - production
+
+permissions:
+  contents: read
+
+concurrency:
+  group: inferno-${{ inputs.stage }}
+  cancel-in-progress: false
+
+env:
+  THERMITE_VERSION: "0.0.7"
+  THERMITE_SHA256: "bf7acb442f743f5ea8040ac7525b4f660af12f13437eac268d9e4c0cc311e3ea"
+
+jobs:
+  deploy:
+    name: deploy ${{ inputs.stage }}
+    # Inferno nodes run Debian 13 (glibc 2.41). Build on Ubuntu 24.04 (glibc 2.39)
+    # so the binary never links against GLIBC_2.42+ (scripts/build-inferno.sh enforces <= 2.41).
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: ${{ inputs.stage }}
+    permissions:
+      id-token: write
+      contents: read
+    env:
+      STAGE: ${{ inputs.stage }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.2
+
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Install pinned Thermite
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/thermite-linux-x64.tar.gz"
+          curl --fail --location --retry 3 --max-time 180 \
+            "https://github.com/anomalyco/thermite/releases/download/v${THERMITE_VERSION}/thermite-linux-x64.tar.gz" \
+            -o "$archive"
+          echo "${THERMITE_SHA256}  ${archive}" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/bin"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/bin" thermite
+          chmod 755 "$RUNNER_TEMP/bin/thermite"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/bin/thermite" --version
+
+      # anomalyco/opentunnel is public, while anomalyco/inferno is private: fetch the locked plugin
+      # with a read-only token instead of mirroring it into this repo's releases.
+      - name: Fetch locked Thermite plugins
+        env:
+          GITHUB_TOKEN: ${{ secrets.INFERNO_READ_TOKEN }}
+        run: |
+          set -euo pipefail
+          test -f thermite.lock
+          thermite lock
+          git diff --exit-code thermite.lock
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          role-to-assume: ${{ inputs.stage == 'production' && 'arn:aws:iam::161170470658:role/inferno-production-deploy-opentunnel' || 'arn:aws:iam::438095551154:role/inferno-dev-deploy-opentunnel' }}
+          role-session-name: opentunnel-${{ github.run_id }}
+          aws-region: us-east-1
+
+      - name: Deploy to ${{ inputs.stage }}
+        run: |
+          set -euo pipefail
+          case "$STAGE" in dev|production) ;; *) exit 1 ;; esac
+          ./deploy.sh "$STAGE"

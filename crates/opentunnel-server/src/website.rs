@@ -26,11 +26,63 @@ pub enum Resolved<'a> {
     NotFound,
 }
 
+#[cfg(feature = "embed-website")]
+mod embedded {
+    include!(concat!(env!("OUT_DIR"), "/embedded_website.rs"));
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    Disk,
+    Embedded,
+    Empty,
+}
+
 impl Website {
     pub fn load(root: &Path) -> Result<Self> {
         let mut files = HashMap::new();
         load_dir(root, root, &mut files)?;
         Ok(Self { files })
+    }
+
+    pub fn from_entries(entries: &[(&str, &'static [u8])]) -> Self {
+        let mut files = HashMap::with_capacity(entries.len());
+        for (relative, body) in entries {
+            insert_asset(&mut files, (*relative).to_owned(), Bytes::from_static(body));
+        }
+        Self { files }
+    }
+
+    /// The website compiled into the binary with `--features embed-website`, or empty without it.
+    pub fn embedded() -> Self {
+        #[cfg(feature = "embed-website")]
+        {
+            Self::from_entries(embedded::FILES)
+        }
+        #[cfg(not(feature = "embed-website"))]
+        {
+            Self::default()
+        }
+    }
+
+    /// Loads `root` when it exists on disk, otherwise falls back to `fallback` (the embedded website).
+    pub fn load_with_fallback(
+        root: &Path,
+        fallback: impl FnOnce() -> Self,
+    ) -> Result<(Self, Source)> {
+        if root.is_dir() {
+            return Ok((Self::load(root)?, Source::Disk));
+        }
+        let embedded = fallback();
+        if !embedded.is_empty() {
+            return Ok((embedded, Source::Embedded));
+        }
+        Ok((embedded, Source::Empty))
+    }
+
+    /// Loads `root` when it exists on disk, otherwise falls back to [`Website::embedded`].
+    pub fn load_or_embedded(root: &Path) -> Result<(Self, Source)> {
+        Self::load_with_fallback(root, Self::embedded)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -88,18 +140,22 @@ fn load_dir(root: &Path, dir: &Path, files: &mut HashMap<String, Asset>) -> Resu
             .to_string_lossy()
             .replace('\\', "/");
         let body = Bytes::from(std::fs::read(&path)?);
-        let digest = ring::digest::digest(&ring::digest::SHA256, &body);
-        files.insert(
-            relative.clone(),
-            Asset {
-                content_type: content_type(&relative),
-                etag: format!("\"{}\"", crate::crypto::hex(&digest.as_ref()[..16])),
-                immutable: relative.starts_with("assets/"),
-                body,
-            },
-        );
+        insert_asset(files, relative, body);
     }
     Ok(())
+}
+
+fn insert_asset(files: &mut HashMap<String, Asset>, relative: String, body: Bytes) {
+    let digest = ring::digest::digest(&ring::digest::SHA256, &body);
+    files.insert(
+        relative.clone(),
+        Asset {
+            content_type: content_type(&relative),
+            etag: format!("\"{}\"", crate::crypto::hex(&digest.as_ref()[..16])),
+            immutable: relative.starts_with("assets/"),
+            body,
+        },
+    );
 }
 
 fn content_type(path: &str) -> &'static str {
@@ -169,5 +225,49 @@ mod tests {
         };
         assert!(asset.immutable);
         assert_eq!(asset.content_type, "text/javascript; charset=utf-8");
+    }
+
+    #[test]
+    fn prefers_disk_and_falls_back_to_embedded() {
+        let embedded = || {
+            Website::from_entries(&[
+                ("index.html", b"embedded-home"),
+                ("assets/app.js", b"console.log(1)"),
+            ])
+        };
+
+        let missing = tempfile::tempdir().unwrap();
+        let absent = missing.path().join("does-not-exist");
+        let (site, source) = Website::load_with_fallback(&absent, embedded).unwrap();
+        assert_eq!(source, Source::Embedded);
+        assert_eq!(body(site.resolve("/")), "embedded-home");
+        let Resolved::File(asset) = site.resolve("/assets/app.js") else {
+            panic!()
+        };
+        assert!(asset.immutable);
+        assert_eq!(asset.content_type, "text/javascript; charset=utf-8");
+
+        let (empty, source) = Website::load_with_fallback(&absent, Website::default).unwrap();
+        assert_eq!(source, Source::Empty);
+        assert!(empty.is_empty());
+
+        let (disk_dir, _) = site_on_disk();
+        let (disk, source) = Website::load_with_fallback(disk_dir.path(), embedded).unwrap();
+        assert_eq!(source, Source::Disk);
+        assert_eq!(body(disk.resolve("/")), "home");
+    }
+
+    fn site_on_disk() -> (tempfile::TempDir, Website) {
+        site()
+    }
+
+    #[cfg(feature = "embed-website")]
+    #[test]
+    fn embedded_feature_includes_index() {
+        let missing = tempfile::tempdir().unwrap();
+        let (site, source) =
+            Website::load_or_embedded(&missing.path().join("does-not-exist")).unwrap();
+        assert_eq!(source, Source::Embedded);
+        assert!(matches!(site.resolve("/"), Resolved::File(_)));
     }
 }

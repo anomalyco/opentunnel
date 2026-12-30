@@ -131,12 +131,13 @@ pub struct Jobs {
     stopping: std::sync::atomic::AtomicBool,
 }
 
-/// The lease owner for this process: the Fly machine ID, which survives restarts so a restarted server takes
-/// its own jobs back at once, or a random name.
+/// The lease owner for this process: the Fly machine ID (or Inferno `<hostname>-<slot>`), which survives
+/// restarts so a restarted server takes its own jobs back at once, or a random name.
 pub fn lease_owner() -> String {
-    std::env::var("FLY_MACHINE_ID")
-        .ok()
-        .filter(|id| !id.is_empty())
+    let fly = std::env::var("FLY_MACHINE_ID").ok();
+    let host = std::env::var("INFERNO_HOSTNAME").ok();
+    let slot = std::env::var("INFERNO_SLOT").ok();
+    crate::config::machine_id_from(fly.as_deref(), host.as_deref(), slot.as_deref())
         .unwrap_or_else(|| format!("process-{}", uuid()))
 }
 

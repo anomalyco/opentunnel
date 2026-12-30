@@ -84,15 +84,15 @@ pub fn acceptor(certificate: Arc<ServerCertificate>) -> tokio_rustls::TlsAccepto
     tokio_rustls::TlsAcceptor::from(Arc::new(config))
 }
 
-/// A TCP stream that first replays bytes already read from it (the ClientHello).
-pub struct Replay {
+/// A stream that first replays bytes already read from it (the ClientHello).
+pub struct Replay<S = TcpStream> {
     prefix: Vec<u8>,
     position: usize,
-    inner: TcpStream,
+    inner: S,
 }
 
-impl Replay {
-    pub fn new(prefix: Vec<u8>, inner: TcpStream) -> Self {
+impl<S> Replay<S> {
+    pub fn new(prefix: Vec<u8>, inner: S) -> Self {
         Self {
             prefix,
             position: 0,
@@ -101,7 +101,7 @@ impl Replay {
     }
 }
 
-impl AsyncRead for Replay {
+impl<S: AsyncRead + Unpin> AsyncRead for Replay<S> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         context: &mut Context<'_>,
@@ -122,7 +122,7 @@ impl AsyncRead for Replay {
     }
 }
 
-impl AsyncWrite for Replay {
+impl<S: AsyncWrite + Unpin> AsyncWrite for Replay<S> {
     fn poll_write(
         mut self: Pin<&mut Self>,
         context: &mut Context<'_>,

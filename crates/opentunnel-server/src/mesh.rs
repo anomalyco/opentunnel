@@ -76,8 +76,10 @@ const WRITE_BATCH: usize = 1 << 20;
 
 #[derive(Debug, Clone)]
 pub struct MeshConfig {
-    /// A name whose addresses are the peers, at this machine's internal port.
+    /// A name whose addresses are the peers, at this machine's internal port (or each port in `ports`).
     pub dns: Option<String>,
+    /// Ports to probe on every IP resolved from `dns` (empty: this machine's own internal port).
+    pub ports: Vec<u16>,
     /// Static peer addresses, `host:port`.
     pub peers: Vec<String>,
     pub discovery: Duration,
@@ -96,6 +98,7 @@ impl Default for MeshConfig {
     fn default() -> Self {
         Self {
             dns: None,
+            ports: Vec::new(),
             peers: Vec::new(),
             discovery: Duration::from_secs(5),
             ping: Duration::from_secs(1),
@@ -370,6 +373,33 @@ fn sane_time(at: u64, now: u64) -> u64 {
 }
 
 /// A machine ID as it may appear in a handshake line.
+/// Expands resolved DNS peer IPs across `ports` (or `[default_port]` when `ports` is empty), deduplicating and
+/// omitting `own`.
+pub fn expand_dns_ports(
+    ips: impl IntoIterator<Item = std::net::IpAddr>,
+    ports: &[u16],
+    default_port: u16,
+    own: Option<SocketAddr>,
+) -> Vec<SocketAddr> {
+    let fallback = [default_port];
+    let ports = if ports.is_empty() {
+        &fallback[..]
+    } else {
+        ports
+    };
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for ip in ips {
+        for &port in ports {
+            let address = SocketAddr::new(ip, port);
+            if Some(address) != own && seen.insert(address) {
+                out.push(address);
+            }
+        }
+    }
+    out
+}
+
 fn valid_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 191
@@ -688,16 +718,39 @@ impl Mesh {
 
     /// Whether every machine known by address is linked. While not (a peer starting or unreachable), events may
     /// be missed, so cached answers are trusted only briefly.
+    ///
+    /// With multiple `MESH_PORTS` (blue/green slots sharing one host IP), only one slot runs per host in steady
+    /// state, so a DNS-discovered remote IP counts as linked once at least one of its ports is linked (and this
+    /// machine's own IP is already represented by itself).
     pub fn complete(&self) -> bool {
-        let current: Vec<SocketAddr> = self
+        let current: Vec<(SocketAddr, bool)> = self
             .addresses
             .lock()
             .expect("mesh addresses lock")
             .iter()
             .filter(|(_, address)| address.current)
-            .map(|(address, _)| *address)
+            .map(|(address, known)| (*address, known.is_static))
             .collect();
-        current.into_iter().all(|address| self.linked(address))
+        if self.config.ports.len() <= 1 {
+            return current.into_iter().all(|(address, _)| self.linked(address));
+        }
+        let own_ip = self.own_address().map(|address| address.ip());
+        let mut hosts: HashMap<std::net::IpAddr, bool> = HashMap::new();
+        for (address, is_static) in current {
+            let up = self.linked(address);
+            if is_static {
+                if !up {
+                    return false;
+                }
+                continue;
+            }
+            if Some(address.ip()) == own_ip {
+                continue;
+            }
+            let entry = hosts.entry(address.ip()).or_insert(false);
+            *entry |= up;
+        }
+        hosts.into_values().all(|up| up)
     }
 
     /// The machine IDs linked now.
@@ -1327,7 +1380,15 @@ impl Mesh {
         let mut resolved = true;
         if let (Some(name), Some(own)) = (&self.config.dns, own) {
             match tokio::net::lookup_host((name.as_str(), own.port())).await {
-                Ok(addresses) => found.extend(addresses.map(|address| (address, false))),
+                Ok(addresses) => {
+                    let expanded = expand_dns_ports(
+                        addresses.map(|address| address.ip()),
+                        &self.config.ports,
+                        own.port(),
+                        Some(own),
+                    );
+                    found.extend(expanded.into_iter().map(|address| (address, false)));
+                }
                 Err(error) => {
                     resolved = false;
                     debug!(name, %error, "could not resolve the mesh peers");
