@@ -20,6 +20,9 @@ version_le() {
   [[ "$highest" == "$2" ]]
 }
 
+if [[ "${INFERNO_PREBUILT:-}" == "1" && -x "$OUT_ABS" ]]; then
+  echo "using prebuilt $OUT_ABS"
+else
 if [[ ! -d node_modules ]]; then
   bun install --frozen-lockfile
 fi
@@ -56,6 +59,7 @@ else
       install -m 0755 /target/release/opentunnel-server /out/$(basename "$OUT_ABS")
       chown $(id -u):$(id -g) /out/$(basename "$OUT_ABS")
     "
+fi
 fi
 
 if [[ "$(uname -s)" == "Linux" ]]; then

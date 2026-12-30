@@ -15,7 +15,8 @@ const inferno = thermite.plugin("github.com/anomalyco/inferno/thermite")
 const binary = build.Build("opentunnel-server", {
   cwd: ".",
   command: ["bash", "scripts/build-inferno.sh", "./out/opentunnel-server"],
-  inherit: ["HOME", "CARGO_HOME", "RUSTUP_HOME", "DOCKER_HOST", "INFERNO_BUILD_DOCKER"],
+  // INFERNO_PREBUILT lets deploy.sh run the Rust build outside thermite 0.0.7's 30s driver sliceMs cap.
+  inherit: ["HOME", "CARGO_HOME", "RUSTUP_HOME", "DOCKER_HOST", "INFERNO_BUILD_DOCKER", "INFERNO_PREBUILT"],
   inputs: [
     thermite.asset("./Cargo.toml"),
     thermite.asset("./Cargo.lock"),

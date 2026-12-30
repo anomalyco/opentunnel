@@ -47,4 +47,9 @@ if [[ -z "${AWS_SESSION_TOKEN:-}" ]]; then
   unset AWS_PROFILE
 fi
 
+# Build before invoking Thermite: thermite 0.0.7 caps plugin process.exec calls at a 30s sliceMs budget,
+# which a cold Rust release build exceeds. build.Build still verifies glibc/CA roots and hashes the output.
+bash "$DIR/scripts/build-inferno.sh" "$DIR/out/opentunnel-server"
+export INFERNO_PREBUILT=1
+
 exec thermite apply --stage "$STAGE" --dir "$DIR" --yes "$@"
