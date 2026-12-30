@@ -57,6 +57,7 @@ const app = inferno.App("opentunnel", {
     MESH_DNS: "global.opentunnel.app.internal",
     MESH_PORTS: "9000,9001",
     INTERNAL_LISTEN: "auto",
+    METRICS_LISTEN: "127.0.0.1:9091",
 
     DATABASE_URL: thermite.secret("DATABASE_URL"),
     INTERNAL_TOKEN: thermite.secret("INTERNAL_TOKEN"),

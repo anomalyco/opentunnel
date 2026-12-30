@@ -1,0 +1,18 @@
+{
+  "id": "prj_394a05b9",
+  "name": "opentunnel",
+  "thermite": "0.0.7",
+  "backend": "s3://anomaly-thermite-dev/opentunnel?region=us-east-1&kms=alias/thermite/inferno",
+  "plugins": {
+    "github.com/anomalyco/inferno/thermite": {
+      "name": "inferno",
+      "hash": "sha256:8af7567866d731ded56528eccfe3d040e216d156130a4941c111a0042fa0755e",
+      "commit": "5b74bc887f196d2c346609f762eabf93b9b1da8a"
+    },
+    "thermite:build": {
+      "name": "build",
+      "version": "0.0.7",
+      "hash": "sha256:b7ce7627e7fbd57300998173af1a92334a6b58f427ff9994dd682e1f236efd34"
+    }
+  }
+}
