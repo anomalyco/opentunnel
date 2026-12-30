@@ -8,14 +8,12 @@ use std::time::Duration;
 
 use anyhow::{Result, bail};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
-use tokio::net::tcp::{ReadHalf, WriteHalf};
 use tokio::sync::watch;
 use tracing::debug;
 
 use crate::bridge::{PROGRESS, ServerControl, data_frame, data_message, hold_outbound, ticks};
 use crate::cluster::{Cluster, FORWARD_ACCEPTED, FORWARD_REFUSED};
-use crate::net::Activity;
+use crate::net::{Activity, Conn, ConnRead, ConnWrite};
 use crate::proxy_protocol;
 use crate::service::{Inbound, Outcome, Route, Service};
 use crate::sni::{CLIENT_HELLO_LIMIT, Hello, HelloParser};
@@ -25,7 +23,7 @@ const MAX_PAYLOAD: usize = opentunnel::protocol::bridge::MAX_PAYLOAD_SIZE;
 
 /// The start of a public connection, read before deciding where it goes.
 pub struct Accepted {
-    pub stream: TcpStream,
+    pub stream: Conn,
     /// The visitor, from the PROXY header when one was required.
     pub peer: SocketAddr,
     /// Everything read after the PROXY header, starting with the ClientHello.
@@ -35,17 +33,22 @@ pub struct Accepted {
 }
 
 /// Reads the optional PROXY header and the ClientHello, within the ClientHello timeout.
-pub async fn accept(stream: TcpStream, peer: SocketAddr, proxy_protocol: bool) -> Result<Accepted> {
+pub async fn accept(
+    stream: impl Into<Conn>,
+    peer: SocketAddr,
+    proxy_protocol: bool,
+) -> Result<Accepted> {
     accept_with(stream, peer, proxy_protocol, Vec::with_capacity(4096)).await
 }
 
 /// [`accept`], after `buffer` was already read from the stream.
 pub async fn accept_with(
-    mut stream: TcpStream,
+    stream: impl Into<Conn>,
     peer: SocketAddr,
     proxy_protocol: bool,
     mut buffer: Vec<u8>,
 ) -> Result<Accepted> {
+    let mut stream = stream.into();
     tokio::time::timeout(CLIENT_HELLO_TIMEOUT, async move {
         let mut peer = peer;
         let mut start = 0;
@@ -224,7 +227,7 @@ pub async fn route_tunnel(service: &Service, accepted: Accepted, origin: Origin<
     let bytes_in = initial.len() as u64;
 
     let _ = stream.set_nodelay(true);
-    crate::net::limit_unsent(&stream, UNSENT_LIMIT);
+    stream.limit_unsent(UNSENT_LIMIT);
     let activity = Activity::default();
     let uploaded = AtomicU64::new(0);
     let (read, write) = stream.split();
@@ -315,7 +318,7 @@ async fn reject(
 
 /// Visitor to tunnel client, counting the bytes read after the ClientHello in `total`.
 async fn upload(
-    mut read: ReadHalf<'_>,
+    mut read: ConnRead<'_>,
     bridge: &crate::service::Bridge,
     conn: u32,
     finish: &crate::service::Finish,
@@ -369,7 +372,7 @@ async fn upload(
 
 /// Tunnel client to visitor, until the client ends its side.
 async fn download(
-    mut write: WriteHalf<'_>,
+    mut write: ConnWrite<'_>,
     mut inbound: tokio::sync::mpsc::UnboundedReceiver<Inbound>,
     bridge: &crate::service::Bridge,
     conn: u32,
@@ -422,14 +425,14 @@ const PROGRESS_CHECK: Duration = Duration::from_secs(1);
 /// Writes `data` to the visitor. While the write waits, notes in `drained_at` each time the visitor acknowledged
 /// another `PROGRESS` bytes: it is reading, only slower than the bridge, and must not be taken for stalled.
 async fn write_watched(
-    write: &mut WriteHalf<'_>,
+    write: &mut ConnWrite<'_>,
     data: &[u8],
     drained_at: Option<&AtomicU64>,
 ) -> std::io::Result<()> {
     let Some(drained_at) = drained_at else {
         return write.write_all(data).await;
     };
-    let socket = std::os::fd::AsRawFd::as_raw_fd(AsRef::<TcpStream>::as_ref(write));
+    let socket = write.raw_fd();
     let writing = write.write_all(data);
     tokio::pin!(writing);
     let start = tokio::time::Instant::now() + PROGRESS_CHECK;

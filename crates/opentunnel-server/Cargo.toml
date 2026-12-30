@@ -10,6 +10,10 @@ rust-version = "1.94"
 description = "The hosted OpenTunnel service: SNI routing, bridges, the HTTP API, and certificates"
 publish = false
 
+[features]
+# Embed the built website (dist/website, or OPENTUNNEL_WEBSITE_DIR) into the binary for single-binary deploys.
+embed-website = []
+
 [dependencies]
 anyhow = "1.0.104"
 base64 = "0.23.1"

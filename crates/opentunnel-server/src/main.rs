@@ -51,10 +51,11 @@ fn database_url(config: &Config) -> Result<String> {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    let machine_id = cli.config.resolved_machine_id();
     opentunnel_server::logging::init(
         cli.config.log_format,
-        cli.config.machine_id.as_deref(),
-        &cli.config.region,
+        machine_id.as_deref(),
+        cli.config.resolved_region(),
     );
     opentunnel_server::install_crypto_provider();
     let clock = Clock::system();

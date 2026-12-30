@@ -57,6 +57,329 @@ pub fn tune(stream: &TcpStream) {
     let _ = stream.set_nodelay(true);
 }
 
+/// Placeholder peer address for connections accepted from a Unix domain socket (replaced by the PROXY protocol
+/// header on the TLS listener).
+pub const UNIX_PEER_PLACEHOLDER: std::net::SocketAddr =
+    std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0);
+
+/// A public connection: TCP (Fly, local) or a Unix stream socket (systemd socket activation on Inferno).
+pub enum Conn {
+    Tcp(TcpStream),
+    #[cfg(unix)]
+    Unix(tokio::net::UnixStream),
+}
+
+impl From<TcpStream> for Conn {
+    fn from(stream: TcpStream) -> Self {
+        Self::Tcp(stream)
+    }
+}
+
+#[cfg(unix)]
+impl From<tokio::net::UnixStream> for Conn {
+    fn from(stream: tokio::net::UnixStream) -> Self {
+        Self::Unix(stream)
+    }
+}
+
+impl Conn {
+    pub fn tune(&self) {
+        if let Self::Tcp(stream) = self {
+            tune(stream);
+        }
+    }
+
+    pub fn set_nodelay(&self, nodelay: bool) -> io::Result<()> {
+        match self {
+            Self::Tcp(stream) => stream.set_nodelay(nodelay),
+            #[cfg(unix)]
+            Self::Unix(_) => Ok(()),
+        }
+    }
+
+    pub fn limit_unsent(&self, bytes: u32) {
+        if let Self::Tcp(stream) = self {
+            limit_unsent(stream, bytes);
+        }
+    }
+
+    pub fn set_zero_linger(&self) -> io::Result<()> {
+        match self {
+            Self::Tcp(stream) => stream.set_zero_linger(),
+            #[cfg(unix)]
+            Self::Unix(_) => Ok(()),
+        }
+    }
+
+    pub fn split(&mut self) -> (ConnRead<'_>, ConnWrite<'_>) {
+        match self {
+            Self::Tcp(stream) => {
+                let (read, write) = stream.split();
+                (ConnRead::Tcp(read), ConnWrite::Tcp(write))
+            }
+            #[cfg(unix)]
+            Self::Unix(stream) => {
+                let (read, write) = stream.split();
+                (ConnRead::Unix(read), ConnWrite::Unix(write))
+            }
+        }
+    }
+}
+
+impl AsyncRead for Conn {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+        buffer: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(stream) => std::pin::Pin::new(stream).poll_read(context, buffer),
+            #[cfg(unix)]
+            Self::Unix(stream) => std::pin::Pin::new(stream).poll_read(context, buffer),
+        }
+    }
+}
+
+impl AsyncWrite for Conn {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+        data: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Tcp(stream) => std::pin::Pin::new(stream).poll_write(context, data),
+            #[cfg(unix)]
+            Self::Unix(stream) => std::pin::Pin::new(stream).poll_write(context, data),
+        }
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(stream) => std::pin::Pin::new(stream).poll_flush(context),
+            #[cfg(unix)]
+            Self::Unix(stream) => std::pin::Pin::new(stream).poll_flush(context),
+        }
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(stream) => std::pin::Pin::new(stream).poll_shutdown(context),
+            #[cfg(unix)]
+            Self::Unix(stream) => std::pin::Pin::new(stream).poll_shutdown(context),
+        }
+    }
+
+    fn poll_write_vectored(
+        self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+        buffers: &[io::IoSlice<'_>],
+    ) -> std::task::Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Tcp(stream) => std::pin::Pin::new(stream).poll_write_vectored(context, buffers),
+            #[cfg(unix)]
+            Self::Unix(stream) => std::pin::Pin::new(stream).poll_write_vectored(context, buffers),
+        }
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        match self {
+            Self::Tcp(stream) => stream.is_write_vectored(),
+            #[cfg(unix)]
+            Self::Unix(stream) => stream.is_write_vectored(),
+        }
+    }
+}
+
+/// Borrowed read half of a [`Conn`], without the lock `tokio::io::split` takes.
+pub enum ConnRead<'a> {
+    Tcp(tokio::net::tcp::ReadHalf<'a>),
+    #[cfg(unix)]
+    Unix(tokio::net::unix::ReadHalf<'a>),
+}
+
+impl AsyncRead for ConnRead<'_> {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+        buffer: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(read) => std::pin::Pin::new(read).poll_read(context, buffer),
+            #[cfg(unix)]
+            Self::Unix(read) => std::pin::Pin::new(read).poll_read(context, buffer),
+        }
+    }
+}
+
+/// Borrowed write half of a [`Conn`], without the lock `tokio::io::split` takes.
+pub enum ConnWrite<'a> {
+    Tcp(tokio::net::tcp::WriteHalf<'a>),
+    #[cfg(unix)]
+    Unix(tokio::net::unix::WriteHalf<'a>),
+}
+
+impl ConnWrite<'_> {
+    #[cfg(unix)]
+    pub fn raw_fd(&self) -> std::os::fd::RawFd {
+        use std::os::fd::AsRawFd;
+        match self {
+            Self::Tcp(write) => AsRef::<TcpStream>::as_ref(write).as_raw_fd(),
+            Self::Unix(write) => AsRef::<tokio::net::UnixStream>::as_ref(write).as_raw_fd(),
+        }
+    }
+}
+
+impl AsyncWrite for ConnWrite<'_> {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+        data: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Tcp(write) => std::pin::Pin::new(write).poll_write(context, data),
+            #[cfg(unix)]
+            Self::Unix(write) => std::pin::Pin::new(write).poll_write(context, data),
+        }
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(write) => std::pin::Pin::new(write).poll_flush(context),
+            #[cfg(unix)]
+            Self::Unix(write) => std::pin::Pin::new(write).poll_flush(context),
+        }
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(write) => std::pin::Pin::new(write).poll_shutdown(context),
+            #[cfg(unix)]
+            Self::Unix(write) => std::pin::Pin::new(write).poll_shutdown(context),
+        }
+    }
+}
+
+/// A public listener: TCP or a Unix stream socket.
+pub enum Listener {
+    Tcp(tokio::net::TcpListener),
+    #[cfg(unix)]
+    Unix(tokio::net::UnixListener),
+}
+
+impl From<tokio::net::TcpListener> for Listener {
+    fn from(listener: tokio::net::TcpListener) -> Self {
+        Self::Tcp(listener)
+    }
+}
+
+#[cfg(unix)]
+impl From<tokio::net::UnixListener> for Listener {
+    fn from(listener: tokio::net::UnixListener) -> Self {
+        Self::Unix(listener)
+    }
+}
+
+impl Listener {
+    pub async fn accept(&self) -> io::Result<(Conn, std::net::SocketAddr)> {
+        match self {
+            Self::Tcp(listener) => {
+                let (stream, peer) = listener.accept().await?;
+                Ok((Conn::Tcp(stream), peer))
+            }
+            #[cfg(unix)]
+            Self::Unix(listener) => {
+                let (stream, _) = listener.accept().await?;
+                Ok((Conn::Unix(stream), UNIX_PEER_PLACEHOLDER))
+            }
+        }
+    }
+}
+
+/// Unix stream listeners handed over by systemd socket activation (`fd 3` HTTP, `fd 4` TLS + PROXY v2).
+#[cfg(unix)]
+pub struct ActivatedSockets {
+    pub http: tokio::net::UnixListener,
+    pub tls: tokio::net::UnixListener,
+}
+
+/// Parses `LISTEN_FDS` and `LISTEN_PID` following `sd_listen_fds(3)` semantics. Returns `Ok(None)` when socket
+/// activation is absent or meant for another PID, `Ok(Some(count))` when `count >= 2`, and an error when
+/// `LISTEN_FDS` is malformed or `1` (both HTTP fd 3 and TLS fd 4 are required).
+pub fn parse_listen_fds(
+    listen_fds: Option<&str>,
+    listen_pid: Option<&str>,
+    pid: u32,
+) -> anyhow::Result<Option<usize>> {
+    let Some(fds) = listen_fds.filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    if let Some(target) = listen_pid.filter(|value| !value.is_empty()) {
+        let target: u32 = target
+            .parse()
+            .map_err(|error| anyhow::anyhow!("invalid LISTEN_PID {target:?}: {error}"))?;
+        if target != pid {
+            return Ok(None);
+        }
+    }
+    let count: usize = fds
+        .parse()
+        .map_err(|error| anyhow::anyhow!("invalid LISTEN_FDS {fds:?}: {error}"))?;
+    match count {
+        0 => Ok(None),
+        1 => anyhow::bail!("LISTEN_FDS=1: expected at least 2 sockets (fd 3 HTTP, fd 4 TLS)"),
+        n => Ok(Some(n)),
+    }
+}
+
+/// Claims systemd socket-activated Unix stream listeners on fd 3 (HTTP) and fd 4 (TLS), when `LISTEN_FDS >= 2`
+/// and `LISTEN_PID` is unset or matches this process.
+#[cfg(unix)]
+pub fn listen_fds() -> anyhow::Result<Option<ActivatedSockets>> {
+    const SD_LISTEN_FDS_START: std::os::fd::RawFd = 3;
+    let fds = std::env::var("LISTEN_FDS").ok();
+    let pid = std::env::var("LISTEN_PID").ok();
+    if parse_listen_fds(fds.as_deref(), pid.as_deref(), std::process::id())?.is_none() {
+        return Ok(None);
+    }
+    let http = unix_listener_from_fd(SD_LISTEN_FDS_START)
+        .map_err(|error| anyhow::anyhow!("socket activation fd 3 (HTTP): {error}"))?;
+    let tls = unix_listener_from_fd(SD_LISTEN_FDS_START + 1)
+        .map_err(|error| anyhow::anyhow!("socket activation fd 4 (TLS): {error}"))?;
+    Ok(Some(ActivatedSockets { http, tls }))
+}
+
+#[cfg(unix)]
+fn unix_listener_from_fd(fd: std::os::fd::RawFd) -> io::Result<tokio::net::UnixListener> {
+    use std::os::fd::FromRawFd;
+    // SAFETY: fcntl(F_GETFD/F_SETFD) only inspects and sets descriptor flags on `fd`; fails with EBADF if `fd`
+    // is not open. Setting FD_CLOEXEC matches sd_listen_fds(3) so child processes (e.g. DNS_HOOK) do not inherit
+    // the listening sockets.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: systemd passed ownership of `fd` to this process (verified via LISTEN_FDS and LISTEN_PID) and
+    // `listen_fds` is called once at startup.
+    let listener = unsafe { std::os::unix::net::UnixListener::from_raw_fd(fd) };
+    listener.set_nonblocking(true)?;
+    tokio::net::UnixListener::from_std(listener)
+}
+
 /// How long a carried connection may go without traffic.
 #[derive(Debug, Clone, Copy)]
 pub struct Timeouts {
@@ -227,20 +550,44 @@ pub fn open_fds() -> Option<usize> {
 }
 
 /// The memory this process may use: the machine's, or its cgroup's limit when lower.
+///
+/// Under systemd sandboxes with `ProcSubset=pid`, `/proc/meminfo` is hidden and the unit's limit lives in its
+/// own cgroup v2 directory (from `/proc/self/cgroup`), so either source alone is accepted.
 pub fn memory_limit() -> Option<u64> {
     let total = std::fs::read_to_string("/proc/meminfo")
-        .ok()?
-        .lines()
-        .find_map(|line| line.strip_prefix("MemTotal:"))?
-        .trim()
-        .trim_end_matches(" kB")
-        .parse::<u64>()
-        .ok()?
-        * 1024;
-    let cgroup = std::fs::read_to_string("/sys/fs/cgroup/memory.max")
         .ok()
-        .and_then(|limit| limit.trim().parse::<u64>().ok());
-    Some(cgroup.map_or(total, |cgroup| cgroup.min(total)))
+        .and_then(|meminfo| {
+            meminfo
+                .lines()
+                .find_map(|line| line.strip_prefix("MemTotal:"))?
+                .trim()
+                .trim_end_matches(" kB")
+                .parse::<u64>()
+                .ok()
+                .map(|kb| kb * 1024)
+        });
+    let read_max = |path: &std::path::Path| {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|limit| limit.trim().parse::<u64>().ok())
+    };
+    let own_cgroup = std::fs::read_to_string("/proc/self/cgroup")
+        .ok()
+        .and_then(|text| {
+            let rel = text.lines().find_map(|line| line.strip_prefix("0::"))?;
+            let rel = rel.trim().trim_start_matches('/');
+            (!rel.is_empty()).then(|| {
+                std::path::Path::new("/sys/fs/cgroup")
+                    .join(rel)
+                    .join("memory.max")
+            })
+        })
+        .and_then(|path| read_max(&path));
+    let cgroup = own_cgroup.or_else(|| read_max(std::path::Path::new("/sys/fs/cgroup/memory.max")));
+    match (total, cgroup) {
+        (Some(total), Some(cgroup)) => Some(total.min(cgroup)),
+        (total, cgroup) => total.or(cgroup),
+    }
 }
 
 /// The open file limit asked for when the process may raise its hard limit (root, as on Fly). Fly's machines

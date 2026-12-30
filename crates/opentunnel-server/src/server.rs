@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 use tracing::{debug, error, info, warn};
 
@@ -24,7 +24,7 @@ use crate::relay;
 use crate::service::Service;
 use crate::store::Store;
 use crate::tls;
-use crate::website::Website;
+use crate::website::{self, Website};
 
 /// What one public connection may cost, for the connection limit: a bridge is ~50 KB in production.
 const CONNECTION_MEMORY: u64 = 64 * 1024;
@@ -100,7 +100,7 @@ impl Server {
                 url.clone(),
                 config.analytics_token.clone(),
             )
-            .with_region(config.region.clone()),
+            .with_region(config.resolved_region().to_owned()),
             _ => Analytics::disabled(clock.clone()),
         };
         let service = Service::new(
@@ -189,14 +189,18 @@ impl Server {
             Some(certificates.clone()),
         );
 
-        let website = if config.website_dir.is_dir() {
-            let website = Website::load(&config.website_dir)?;
-            info!(files = website.len(), dir = %config.website_dir.display(), "loaded the website");
-            website
-        } else {
-            warn!(dir = %config.website_dir.display(), "no website directory; only the API is served");
-            Website::default()
-        };
+        let (website, website_source) = Website::load_or_embedded(&config.website_dir)?;
+        match website_source {
+            website::Source::Disk => {
+                info!(files = website.len(), dir = %config.website_dir.display(), "loaded the website");
+            }
+            website::Source::Embedded => {
+                info!(files = website.len(), "loaded the embedded website");
+            }
+            website::Source::Empty => {
+                warn!(dir = %config.website_dir.display(), "no website directory; only the API is served");
+            }
+        }
 
         let stats = Arc::new(Stats::default());
         let cluster = match config.internal_listen.as_str() {
@@ -204,11 +208,9 @@ impl Server {
             _ => {
                 let cluster = Arc::new(Cluster::new(
                     config
-                        .machine_id
-                        .clone()
-                        .filter(|id| !id.is_empty())
+                        .resolved_machine_id()
                         .unwrap_or_else(|| jobs.owner.clone()),
-                    config.region.clone(),
+                    config.resolved_region().to_owned(),
                     config.internal_token.clone().unwrap_or_default(),
                     clock.clone(),
                     stats.clone(),
@@ -251,19 +253,12 @@ impl Server {
     pub async fn start_background(&self) -> Result<Vec<tokio::task::JoinHandle<()>>> {
         let mut tasks = Vec::new();
         let service = self.app.service.clone();
-        match (&self.config.tls_cert_file, &self.config.tls_key_file) {
-            (Some(certificate), Some(key)) => {
-                let chain = std::fs::read_to_string(certificate)
-                    .with_context(|| format!("reading {}", certificate.display()))?;
-                let key = std::fs::read_to_string(key)
-                    .with_context(|| format!("reading {}", key.display()))?;
-                self.resolver.install(&chain, &key)?;
-                info!("serving the configured certificate for the API domain");
-            }
-            _ => {
-                self.certificates.load().await?;
-                tasks.push(tokio::spawn(self.certificates.clone().run()));
-            }
+        if let Some((chain, key)) = self.config.configured_tls_certificate()? {
+            self.resolver.install(&chain, &key)?;
+            info!("serving the configured certificate for the API domain");
+        } else {
+            self.certificates.load().await?;
+            tasks.push(tokio::spawn(self.certificates.clone().run()));
         }
         match service
             .resume_orphaned_issuance(jobs::ORPHAN_GRACE_MS)
@@ -290,7 +285,8 @@ impl Server {
     }
 
     /// Accepts public TLS connections until the listener fails.
-    pub async fn serve_tls(self: Arc<Self>, listener: TcpListener) -> Result<()> {
+    pub async fn serve_tls(self: Arc<Self>, listener: impl Into<net::Listener>) -> Result<()> {
+        let listener = listener.into();
         let acceptor = tls::acceptor(self.resolver.clone());
         let limit = max_connections();
         info!(limit, "public connection limit");
@@ -304,7 +300,7 @@ impl Server {
                     continue;
                 }
             };
-            net::tune(&stream);
+            stream.tune();
             // Closed rather than left waiting: a stalled accept loop would leave every new connection in the
             // kernel's queue, the healthy ones too.
             let Ok(slot) = slots.clone().try_acquire_owned() else {
@@ -322,7 +318,7 @@ impl Server {
 
     async fn connection(
         &self,
-        stream: TcpStream,
+        stream: net::Conn,
         peer: SocketAddr,
         acceptor: tokio_rustls::TlsAcceptor,
     ) {
@@ -390,18 +386,9 @@ impl Server {
         let Some(cluster) = &self.cluster else {
             return Ok(None);
         };
-        let configured = self.config.internal_listen.as_str();
-        let mut address = tokio::net::lookup_host(configured)
-            .await
-            .with_context(|| format!("INTERNAL_LISTEN {configured}"))?
-            .next()
-            .with_context(|| format!("INTERNAL_LISTEN {configured} has no address"))?;
-        // On Fly, the private network only: never every interface.
-        if address.ip().is_unspecified()
-            && let Some(private) = self.config.private_ip
-        {
-            address.set_ip(private);
-        }
+        let Some(address) = self.config.resolve_internal_listen().await? else {
+            return Ok(None);
+        };
         let listener = net::listen(address).with_context(|| format!("binding {address}"))?;
         let bound = listener.local_addr()?;
         let advertised = match &self.config.internal_address {
@@ -442,7 +429,8 @@ impl Server {
         })
     }
 
-    pub async fn serve_http(self: Arc<Self>, listener: TcpListener) -> Result<()> {
+    pub async fn serve_http(self: Arc<Self>, listener: impl Into<net::Listener>) -> Result<()> {
+        let listener = listener.into();
         let mut errors = AcceptErrors::new("HTTP accept failed");
         loop {
             let (stream, peer) = match listener.accept().await {
@@ -452,7 +440,7 @@ impl Server {
                     continue;
                 }
             };
-            net::tune(&stream);
+            stream.tune();
             let app = self.app.clone();
             let domain = self.config.domain.clone();
             let mode = self.config.http_mode;
@@ -465,25 +453,53 @@ impl Server {
         }
     }
 
-    /// Binds the listeners, runs until SIGTERM or Ctrl-C, then tells bridges to reconnect.
+    /// Binds the listeners (or claims systemd socket-activated fds 3 and 4), runs until SIGTERM or Ctrl-C, then
+    /// tells bridges to reconnect.
     pub async fn run(self) -> Result<()> {
-        let tls_listener = net::listen(self.config.tls_listen)
-            .with_context(|| format!("binding {}", self.config.tls_listen))?;
-        info!(address = %self.config.tls_listen, domain = %self.config.domain, "listening for TLS");
-        let http_listener = match self.config.http_listen.as_str() {
-            "" | "off" => None,
-            address => {
-                let address: SocketAddr = address.parse().context("HTTP_LISTEN")?;
-                let listener =
-                    net::listen(address).with_context(|| format!("binding {address}"))?;
-                info!(%address, mode = ?self.config.http_mode, "listening for HTTP");
-                Some(listener)
+        #[cfg(unix)]
+        let activated = net::listen_fds()?;
+        #[cfg(not(unix))]
+        let activated: Option<()> = None;
+
+        let (tls_listener, http_listener): (net::Listener, Option<net::Listener>) = match activated
+        {
+            #[cfg(unix)]
+            Some(sockets) => {
+                anyhow::ensure!(
+                    self.config.proxy_protocol,
+                    "PROXY_PROTOCOL=true is required with systemd socket activation (fd 4 carries PROXY v2)"
+                );
+                info!(fd = 4, domain = %self.config.domain, "listening for TLS (socket activation)");
+                info!(fd = 3, mode = ?self.config.http_mode, "listening for HTTP (socket activation)");
+                (sockets.tls.into(), Some(sockets.http.into()))
+            }
+            #[cfg(not(unix))]
+            Some(()) => unreachable!(),
+            None => {
+                let tls = net::listen(self.config.tls_listen)
+                    .with_context(|| format!("binding {}", self.config.tls_listen))?;
+                info!(address = %self.config.tls_listen, domain = %self.config.domain, "listening for TLS");
+                let http = match self.config.http_listen.as_str() {
+                    "" | "off" => None,
+                    address => {
+                        let address: SocketAddr = address.parse().context("HTTP_LISTEN")?;
+                        let listener =
+                            net::listen(address).with_context(|| format!("binding {address}"))?;
+                        info!(%address, mode = ?self.config.http_mode, "listening for HTTP");
+                        Some(listener.into())
+                    }
+                };
+                (tls.into(), http)
             }
         };
         let internal_listener = self.bind_internal().await?;
         // Bound as configured (every interface on Fly): Fly's scraper does not reach the 6PN address. Nothing in
-        // the metrics is secret or per tenant.
-        let metrics_listener = crate::metrics::bind(&self.config.metrics_listen).await?;
+        // the metrics is secret or per tenant. On Inferno, `green` offsets the port by +1.
+        let metrics_addr = self
+            .config
+            .resolved_metrics_listen()?
+            .map_or_else(|| "off".to_owned(), |address| address.to_string());
+        let metrics_listener = crate::metrics::bind(&metrics_addr).await?;
         self.start_background().await?;
         if let Some(listener) = metrics_listener {
             tokio::spawn(crate::metrics::serve(listener, self.metrics_sampler()));

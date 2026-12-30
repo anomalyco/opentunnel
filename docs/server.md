@@ -309,8 +309,9 @@ Every flag also reads an environment variable (`opentunnel-server --help`).
 | `PROXY_PROTOCOL` | `false` | require a PROXY v1/v2 header on :443 (`true` on Fly) |
 | `DATABASE_URL` | | secret: `mysql://user:password@host/opentunnel?ssl-mode=VERIFY_IDENTITY` (PlanetScale's "MySQL" connection string). TLS with certificate checks is the default and is required unless the host is loopback |
 | `STARTUP_DB_TIMEOUT_MS` | `120000` | at startup, exit with status 1 if the database is still unreachable after this long (Fly restarts the machine); 0 waits forever |
-| `WEBSITE_DIR` | `/app/website` | |
+| `WEBSITE_DIR` | `/app/website` | when absent on disk, falls back to the website compiled in with `--features embed-website` |
 | `TLS_CERT_FILE` / `TLS_KEY_FILE` | | serve this certificate for the domain instead of issuing one |
+| `TLS_CERT_PEM` / `TLS_KEY_PEM` | | secrets: same as `TLS_CERT_FILE` / `TLS_KEY_FILE`, passed inline as PEM (mutually exclusive with the file vars) |
 | `ISSUER` | `acme` | `local` is an insecure built-in CA for development and tests |
 | `LOCAL_CA_FILE` | | with `ISSUER=local`, write the CA certificate here for clients to trust |
 | `ACME_URL` | ZeroSSL DV90 | |
@@ -330,11 +331,13 @@ Every flag also reads an environment variable (`opentunnel-server --help`).
 | `TRUSTED_PROXY_RANGES` | Cloudflare's ranges | CIDRs (comma-separated) whose `CF-Connecting-IP` names the client; `off` trusts none |
 | `ANALYTICS_URL`, `ANALYTICS_TOKEN` | | the platform event stream's HTTP endpoint and bearer token; analytics are off without the URL |
 | `ADMIN_TOKEN` | | secret: enables `POST /api/admin/{import,export,stats}` |
-| `INTERNAL_LISTEN` | `off` | the internal listener for other machines: mesh links, forwarded visitors, route checks (`[::]:9000` on Fly, bound to `FLY_PRIVATE_IP`); `off` runs a single machine without the mesh |
+| `INTERNAL_LISTEN` | `off` | the internal listener for other machines: mesh links, forwarded visitors, route checks (`[::]:9000` on Fly, bound to `FLY_PRIVATE_IP`); `auto` binds `INFERNO_MESH_IP` (or `FLY_PRIVATE_IP`) on the slot's port from `MESH_PORTS` (default `9000`/`9001`); `off` runs a single machine without the mesh |
 | `INTERNAL_TOKEN` | | secret shared by all machines, required with `INTERNAL_LISTEN`; never sent, only proven ([Multiple regions](#multiple-regions)) |
 | `INTERNAL_ADDRESS` | `[FLY_PRIVATE_IP]:<port>` | where other machines reach this one |
 | `FLY_MACHINE_ID`, `FLY_REGION`, `FLY_PRIVATE_IP`, `FLY_APP_NAME` | random, `local`, , | set by Fly: the machine's ID in the mesh (also the job lease owner), region, 6PN address, and app (for `MESH_DNS`) |
-| `MESH_DNS` | `<FLY_APP_NAME>.internal` | a name whose AAAA/A records are the other machines, at this machine's internal port; `off` disables it |
+| `INFERNO_HOSTNAME`, `INFERNO_SLOT`, `INFERNO_REGION`, `INFERNO_MESH_IP` | | set by Inferno; fallbacks when the matching `FLY_*` variable is unset (machine ID is `<hostname>-<slot>`, or `<hostname>` without a slot) |
+| `MESH_DNS` | `<FLY_APP_NAME>.internal` | a name whose AAAA/A records are the other machines, at this machine's internal port (or each port in `MESH_PORTS`); `off` disables it |
+| `MESH_PORTS` | | comma-separated ports probed on every `MESH_DNS` IP (e.g. `9000,9001` for blue/green slots on one host); with `INFERNO_SLOT`, `blue` binds the first and `green` the second |
 | `MESH_PEERS` | | static peer addresses (`host:port`, comma-separated), in addition to `MESH_DNS` |
 | `MESH_DISCOVERY_MS` | `5000` | how often `MESH_DNS` is resolved again |
 | `MESH_PING_MS` / `MESH_DEAD_MS` | `1000` / `5000` | an idle link pings this often; a peer silent this long is down |
@@ -343,7 +346,8 @@ Every flag also reads an environment variable (`opentunnel-server --help`).
 | `MAX_CONNS_PER_BRIDGE` | `256` | public connections one bridge carries at once; a client advertising a lower `max_conns` gets that ([Bridge limits](#bridge-limits)) |
 | `MAX_CONNS_PER_TUNNEL` | `1024` | public connections one tunnel carries at once on a machine, over all its bridges |
 | `BUFFERED_BYTES_LIMIT` | `268435456` | bytes of connection data a machine holds in memory at once (256 MiB), on top of each bridge's and connection's budget |
-| `METRICS_LISTEN` | `off` | Prometheus metrics at `/metrics` (`[::]:9091` on Fly: every interface, as Fly's scraper does not reach the 6PN address; unauthenticated, not in `[[services]]`); see [Observability](#observability) |
+| `METRICS_LISTEN` | `off` | Prometheus metrics at `/metrics` (`[::]:9091` on Fly: every interface, as Fly's scraper does not reach the 6PN address; unauthenticated, not in `[[services]]`); offset by `+1` when `INFERNO_SLOT=green` so blue/green slots on one host do not collide; see [Observability](#observability) |
+| `LISTEN_FDS` / `LISTEN_PID` | | systemd socket activation (Unix): when `LISTEN_FDS >= 2` and `LISTEN_PID` matches this process (or is unset), serves HTTP on fd 3 and TLS + PROXY v2 on fd 4 (requires `PROXY_PROTOCOL=true`) instead of binding `HTTP_LISTEN`/`TLS_LISTEN` |
 | `SHUTDOWN_DRAIN_MS` | `10000` | after SIGTERM, how long the server keeps accepting and serving while bridges move elsewhere |
 | `LOG_FORMAT` | `text` | `json` writes one JSON object per line (`json` on Fly) |
 | `MESH_VERIFY_ADDRESS` | `true` | a peer's mesh address must be where its connection comes from and, on Fly, what `<machine>.vm.<app>.internal` resolves to ([Multiple regions](#multiple-regions)) |
