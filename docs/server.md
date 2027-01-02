@@ -517,6 +517,9 @@ against the same budget.
   random point) each machine also sets an alarm again for any active tunnel
   with a ready certificate, no renewal running and no alarm
   (`Service::rearm_lost_alarms`, `opentunnel_renewal_alarms_rearmed_total`).
+  It pages the IDs of tunnels without an alarm and reads only that page's
+  records, since most of them have no ready certificate; filtering on the
+  record while paging outlasted the query timeout on every run.
 - **Renewals spread**: a tunnel's renewal is due 30 days before its
   certificate expires plus a stable offset of up to a day from its ID
   (`service::renew_at`). ZeroSSL certificates all expire at 23:59:59 UTC, so
