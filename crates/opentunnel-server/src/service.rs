@@ -1242,12 +1242,7 @@ impl Service {
         let mut after = String::new();
         let mut rearmed = 0;
         loop {
-            let page = self.store.ready_tunnels_without_alarm(&after, PAGE).await?;
-            let Some(last) = page.last() else {
-                break;
-            };
-            after = last.id.clone();
-            let full = page.len() == PAGE;
+            let (last, page) = self.store.ready_tunnels_without_alarm(&after, PAGE).await?;
             for record in page {
                 let now = self.now();
                 let Some(expiry) = record.ready_expiry().and_then(parse_iso) else {
@@ -1273,8 +1268,9 @@ impl Service {
                     rearmed += 1;
                 }
             }
-            if !full {
-                break;
+            match last {
+                Some(last) => after = last,
+                None => break,
             }
         }
         if rearmed > 0 {

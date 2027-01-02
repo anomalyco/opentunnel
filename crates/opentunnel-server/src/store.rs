@@ -910,29 +910,52 @@ impl Store {
         .await
     }
 
-    /// Up to `limit` live tunnels with IDs after `after`, in ID order, that have a ready certificate and no
-    /// alarm: the candidates for a lost renewal alarm.
+    /// Scans up to `limit` live tunnels without an alarm and with IDs after `after`, in ID order, and returns the
+    /// last ID scanned (`None` once there are no more) and those of them that have a ready certificate: the
+    /// candidates for a lost renewal alarm. Most tunnels without an alarm have no ready certificate, so the
+    /// IDs are paged first and only that page's records are read: filtering on the record while paging made
+    /// one query read tens of thousands of records and outlast the query timeout.
     pub async fn ready_tunnels_without_alarm(
         &self,
         after: &str,
         limit: usize,
-    ) -> Result<Vec<StoredTunnel>> {
-        timed("ready_tunnels_without_alarm", async {
-            let rows: Vec<String> = sqlx::query_scalar(
-                "SELECT record FROM tunnels WHERE alarm_at IS NULL AND deleted = 0 AND id > ? \
-                 AND JSON_UNQUOTE(JSON_EXTRACT(record, '$.certificate.state.type')) = 'ready' \
-                 ORDER BY id LIMIT ?",
+    ) -> Result<(Option<String>, Vec<StoredTunnel>)> {
+        let ids: Vec<String> = timed("tunnels_without_alarm", async {
+            sqlx::query_scalar(
+                "SELECT id FROM tunnels WHERE alarm_at IS NULL AND deleted = 0 AND id > ? ORDER BY id LIMIT ?",
             )
             .bind(after)
             .bind(limit as i64)
             .fetch_all(&self.pool)
             .await
-            .map_err(db)?;
-            rows.iter()
-                .map(|row| serde_json::from_str(row).context("decoding a stored tunnel"))
-                .collect()
+            .map_err(db)
         })
-        .await
+        .await?;
+        let mut ready = Vec::new();
+        for chunk in ids.chunks(500) {
+            let rows: Vec<String> = timed("ready_tunnels_without_alarm", async {
+                let mut query = sqlx::QueryBuilder::new(
+                    "SELECT record FROM tunnels WHERE alarm_at IS NULL AND deleted = 0 \
+                     AND JSON_UNQUOTE(JSON_EXTRACT(record, '$.certificate.state.type')) = 'ready' AND id IN (",
+                );
+                let mut separated = query.separated(", ");
+                for id in chunk {
+                    separated.push_bind(id);
+                }
+                query.push(") ORDER BY id");
+                query
+                    .build_query_scalar()
+                    .fetch_all(&self.pool)
+                    .await
+                    .map_err(db)
+            })
+            .await?;
+            for row in rows {
+                ready.push(serde_json::from_str(&row).context("decoding a stored tunnel")?);
+            }
+        }
+        let last = (ids.len() == limit).then(|| ids.last().cloned()).flatten();
+        Ok((last, ready))
     }
 
     /// Takes and returns the alarms due at `now`, like a Durable Object alarm firing once: each moves
@@ -2115,6 +2138,45 @@ mod tests {
             vec!["deletedtunnl".to_owned()]
         );
         assert!(store.deleted_tunnels(&[]).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn pages_ready_tunnels_without_alarm() {
+        use opentunnel::protocol::api::{CertificateInfo, CertificateState};
+        let Some(store) = test_store().await else {
+            return;
+        };
+        let ready = |id: &str| StoredTunnel {
+            certificate: Some(CertificateInfo {
+                id: format!("cert_{id}"),
+                state: CertificateState::Ready {
+                    certificate: "CERT".into(),
+                    chain: "CHAIN".into(),
+                    expiry: iso(1_900_000_000_000),
+                },
+            }),
+            ..record(id)
+        };
+        // Without a ready certificate, with an alarm, ready, deleted, ready.
+        store.put_tunnel(&record("aaaaaaaaaaaa"), 1).await.unwrap();
+        store.put_tunnel(&ready("bbbbbbbbbbbb"), 1).await.unwrap();
+        store.set_alarm("bbbbbbbbbbbb", Some(5)).await.unwrap();
+        store.put_tunnel(&ready("cccccccccccc"), 1).await.unwrap();
+        let mut deleted = ready("dddddddddddd");
+        deleted.deleted_at = Some(iso(1));
+        store.put_tunnel(&deleted, 1).await.unwrap();
+        store.put_tunnel(&ready("eeeeeeeeeeee"), 1).await.unwrap();
+
+        let ids = |page: &[StoredTunnel]| page.iter().map(|r| r.id.clone()).collect::<Vec<_>>();
+        let (last, page) = store.ready_tunnels_without_alarm("", 2).await.unwrap();
+        assert_eq!(last.as_deref(), Some("cccccccccccc"));
+        assert_eq!(ids(&page), ["cccccccccccc"]);
+        let (last, page) = store
+            .ready_tunnels_without_alarm("cccccccccccc", 2)
+            .await
+            .unwrap();
+        assert_eq!(last, None);
+        assert_eq!(ids(&page), ["eeeeeeeeeeee"]);
     }
 
     #[tokio::test]
